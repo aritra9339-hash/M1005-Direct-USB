@@ -1,0 +1,24 @@
+[package]
+name = "m1005-direct-usb"
+version = "1.0.0"
+description = "Direct USB print and scan utility for HP LaserJet M1005 on macOS"
+authors = ["M1005 Direct"]
+edition = "2021"
+
+[lib]
+name = "m1005_direct_usb_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusb = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"

@@ -1,0 +1,6 @@
+{
+  "name": "M1005 Direct USB",
+  "description": "Direct USB print and scan utility for HP LaserJet M1005 MFP on macOS, bypassing CUPS and native print services.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
