@@ -16,9 +16,6 @@ jobs:
   auto-release:
     if: ${{ !startsWith(github.ref, 'refs/tags/') && !contains(github.event.head_commit.message, '[skip ci]') }}
     runs-on: ubuntu-latest
-    outputs:
-      next_ver: ${{ steps.next_ver.outputs.next_ver }}
-      next_tag: ${{ steps.next_ver.outputs.next_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,8 +23,7 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Calculate next version and tag
-        id: next_ver
+      - name: Bump version and push tag
         run: |
           git fetch --tags --force
           LATEST_TAG=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -n 1)
@@ -39,13 +35,7 @@ jobs:
           NEXT_PATCH=$((PATCH + 1))
           NEXT_VER="${MAJOR}.${MINOR}.${NEXT_PATCH}"
           NEXT_TAG="v${NEXT_VER}"
-          echo "next_ver=$NEXT_VER" >> "$GITHUB_OUTPUT"
-          echo "next_tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Bump version in project files
-        env:
-          NEXT_VER: ${{ steps.next_ver.outputs.next_ver }}
-        run: |
           node -e '
             const fs = require("fs");
             const ver = process.env.NEXT_VER;
@@ -66,12 +56,8 @@ jobs:
               cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
               fs.writeFileSync(cargoPath, cargo);
             }
-          '
+          ' NEXT_VER="$NEXT_VER"
 
-      - name: Commit version bump and push tag
-        env:
-          NEXT_TAG: ${{ steps.next_ver.outputs.next_tag }}
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
@@ -83,8 +69,7 @@ jobs:
           git push origin "$NEXT_TAG"
 
   build-macos:
-    needs: auto-release
-    if: ${{ always() && (needs.auto-release.result == 'success' || needs.auto-release.result == 'skipped') && !contains(github.event.head_commit.message, '[skip ci]') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     strategy:
       fail-fast: false
       matrix:
@@ -99,14 +84,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || format('refs/tags/{0}', needs.auto-release.outputs.next_tag) }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -122,7 +107,7 @@ jobs:
         run: brew install libusb pkg-config
 
       - name: Install frontend dependencies
-        run: npm ci --legacy-peer-deps
+        run: bun install --frozen-lockfile
 
       - name: Build Tauri Release & Updater Artifacts
         uses: tauri-apps/tauri-action@v0
@@ -131,8 +116,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || needs.auto-release.outputs.next_tag }}
-          releaseName: 'M1005 Direct ${{ startsWith(github.ref, "refs/tags/") && github.ref_name || needs.auto-release.outputs.next_tag }}'
+          tagName: ${{ github.ref_name }}
+          releaseName: 'M1005 Direct ${{ github.ref_name }}'
           releaseBody: 'Direct USB print and scan build for HP LaserJet M1005 on macOS.'
           releaseDraft: false
           prerelease: false
