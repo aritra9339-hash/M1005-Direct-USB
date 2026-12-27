@@ -29,3 +29,42 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Browser / WebView Print CSS: outputs exact placed sheet coordinates */
+.print-sheets-root {
+  display: none;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    height: auto !important;
+    width: auto !important;
+  }
+
+  .app-shell {
+    display: none !important;
+  }
+
+  .print-sheets-root {
+    display: block !important;
+  }
+
+  .print-sheet-page {
+    position: relative;
+    overflow: hidden;
+    background: #ffffff;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .print-sheet-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}

@@ -1,8 +1,10 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { getLayoutSheetIndices, getSheetDimensionsMm } from './layoutEngine';
 import type {
   NUpLayout,
   PageOrientation,
+  PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
   RenderedPagePreview,
@@ -388,6 +390,32 @@ function renderTextDocumentPages(
   });
 }
 
+function drawImageTight(
+  img: HTMLImageElement,
+  maxLongEdge = 2200
+): { canvas: HTMLCanvasElement; width: number; height: number } {
+  const srcW = Math.max(1, img.naturalWidth || img.width);
+  const srcH = Math.max(1, img.naturalHeight || img.height);
+  const longEdge = Math.max(srcW, srcH);
+  const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+  const width = Math.max(1, Math.round(srcW * scale));
+  const height = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize image canvas.');
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+  return { canvas, width, height };
+}
+
 export async function preparePrintDocument(
   file: File,
   options: Pick<PrintJobOptions, 'paperSize'>,
@@ -431,13 +459,6 @@ export async function preparePrintDocument(
           canvas: renderCanvas,
         }).promise;
 
-        const highCanvas = drawFittedSheet(
-          renderCanvas,
-          renderCanvas.width,
-          renderCanvas.height,
-          highSize.width,
-          highSize.height
-        );
         const thumbCanvas = drawFittedSheet(
           renderCanvas,
           renderCanvas.width,
@@ -448,10 +469,12 @@ export async function preparePrintDocument(
 
         pages.push({
           pageNumber: pageNum,
-          width: highSize.width,
-          height: highSize.height,
+          width: renderCanvas.width,
+          height: renderCanvas.height,
+          sourceWidth: baseViewport.width,
+          sourceHeight: baseViewport.height,
           thumbnailDataUrl: thumbCanvas.toDataURL('image/png'),
-          highResDataUrl: highCanvas.toDataURL('image/png'),
+          highResDataUrl: renderCanvas.toDataURL('image/png'),
         });
       }
 
@@ -471,11 +494,14 @@ export async function preparePrintDocument(
 
   if (isAnyImageFile(file)) {
     const img = await loadImageFromFile(file);
-    const srcW = img.naturalWidth || img.width;
-    const srcH = img.naturalHeight || img.height;
-
-    const highCanvas = drawFittedSheet(img, srcW, srcH, highSize.width, highSize.height);
-    const thumbCanvas = drawFittedSheet(img, srcW, srcH, thumbSize.width, thumbSize.height);
+    const { canvas: tightCanvas, width, height } = drawImageTight(img);
+    const thumbCanvas = drawFittedSheet(
+      tightCanvas,
+      width,
+      height,
+      thumbSize.width,
+      thumbSize.height
+    );
 
     return {
       fileName: file.name,
@@ -485,10 +511,12 @@ export async function preparePrintDocument(
       pages: [
         {
           pageNumber: 1,
-          width: highSize.width,
-          height: highSize.height,
+          width,
+          height,
+          sourceWidth: img.naturalWidth || width,
+          sourceHeight: img.naturalHeight || height,
           thumbnailDataUrl: thumbCanvas.toDataURL('image/png'),
-          highResDataUrl: highCanvas.toDataURL('image/png'),
+          highResDataUrl: tightCanvas.toDataURL('image/png'),
         },
       ],
       rawBytes,
@@ -513,6 +541,111 @@ export async function preparePrintDocument(
   throw new Error(
     `Unsupported file "${file.name}". Please choose a PDF, image, or text document.`
   );
+}
+
+/**
+ * Prepares multiple image files together into a single multi-page document so users can
+ * freely arrange, overlap, resize, and rotate all images on the same A4/Letter canvas.
+ */
+export async function prepareMultipleImagesDocument(
+  files: File[],
+  paperSize: 'a4' | 'letter',
+  onParseProgress?: (current: number, total: number) => void
+): Promise<PreparedPrintDocument> {
+  const thumbSize = getThumbnailSheetSize(paperSize);
+  const pages: RenderedPagePreview[] = [];
+  let totalSize = 0;
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    onParseProgress?.(i + 1, files.length);
+    totalSize += file.size;
+    const img = await loadImageFromFile(file);
+    const { canvas: tightCanvas, width, height } = drawImageTight(img);
+    const thumbCanvas = drawFittedSheet(
+      tightCanvas,
+      width,
+      height,
+      thumbSize.width,
+      thumbSize.height
+    );
+
+    pages.push({
+      pageNumber: i + 1,
+      width,
+      height,
+      sourceWidth: img.naturalWidth || width,
+      sourceHeight: img.naturalHeight || height,
+      thumbnailDataUrl: thumbCanvas.toDataURL('image/png'),
+      highResDataUrl: tightCanvas.toDataURL('image/png'),
+    });
+  }
+
+  return {
+    fileName:
+      files.length === 1 ? files[0].name : `${files.length} Images Layout`,
+    fileSize: totalSize,
+    mimeType: files.length === 1 ? files[0].type || 'image/png' : 'image/png',
+    pageCount: pages.length,
+    pages,
+    rawBytes: files.length === 1 ? new Uint8Array(await files[0].arrayBuffer()) : new Uint8Array(0),
+    isNativePrintFile: files.length === 1 && isNativeImageFile(files[0]),
+  };
+}
+
+/**
+ * Appends additional image files as new pages to an existing document so users can
+ * drop/add extra images directly onto their current free-form sheet.
+ */
+export async function appendImagesToDocument(
+  doc: PreparedPrintDocument,
+  files: File[],
+  paperSize: 'a4' | 'letter'
+): Promise<{ doc: PreparedPrintDocument; addedPageNumbers: number[] }> {
+  const thumbSize = getThumbnailSheetSize(paperSize);
+  const addedPages: RenderedPagePreview[] = [];
+  const addedPageNumbers: number[] = [];
+  let nextPageNum = doc.pages.reduce((m, p) => Math.max(m, p.pageNumber), 0) + 1;
+  let addedBytes = 0;
+
+  for (const file of files) {
+    addedBytes += file.size;
+    const img = await loadImageFromFile(file);
+    const { canvas: tightCanvas, width, height } = drawImageTight(img);
+    const thumbCanvas = drawFittedSheet(
+      tightCanvas,
+      width,
+      height,
+      thumbSize.width,
+      thumbSize.height
+    );
+    addedPages.push({
+      pageNumber: nextPageNum,
+      width,
+      height,
+      sourceWidth: img.naturalWidth || width,
+      sourceHeight: img.naturalHeight || height,
+      thumbnailDataUrl: thumbCanvas.toDataURL('image/png'),
+      highResDataUrl: tightCanvas.toDataURL('image/png'),
+    });
+    addedPageNumbers.push(nextPageNum);
+    nextPageNum += 1;
+  }
+
+  return {
+    doc: {
+      ...doc,
+      fileName:
+        doc.pageCount + addedPages.length > 1
+          ? `${doc.fileName.replace(/\s+\(\+\d+\)$/, '')}`
+          : doc.fileName,
+      fileSize: doc.fileSize + addedBytes,
+      pageCount: doc.pages.length + addedPages.length,
+      pages: [...doc.pages, ...addedPages],
+      isNativePrintFile: false,
+    },
+    addedPageNumbers,
+  };
 }
 
 /**
@@ -766,6 +899,285 @@ export async function renderComposedSheets(
   }
 
   return results;
+}
+
+/**
+ * Generates a pixel-accurate toned data URL for a single source page so interactive
+ * free-form dragging/resizing stays 60fps while matching print output tone exactly.
+ */
+export async function renderTonedPageUrl(
+  sourceDataUrl: string,
+  options: Pick<PrintJobOptions, 'darkness' | 'contrast' | 'brightness' | 'grayscale'>
+): Promise<string> {
+  const needsTone =
+    options.darkness !== 0 ||
+    options.contrast !== 100 ||
+    options.brightness !== 100 ||
+    options.grayscale;
+  if (!needsTone) {
+    return sourceDataUrl;
+  }
+
+  const img = await loadImageFromDataUrl(sourceDataUrl);
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  // Cap interactive preview texture at 1200px long edge for crisp Retina + fast slider updates
+  const maxEdge = 1200;
+  const scale = Math.max(srcW, srcH) > maxEdge ? maxEdge / Math.max(srcW, srcH) : 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(srcW * scale));
+  canvas.height = Math.max(1, Math.round(srcH * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return sourceDataUrl;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  applyXeroxToneAdjustments(canvas, options);
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Renders free-form placed items onto output sheets using exact normalized (0..1)
+ * coordinates, dimensions, stacking order (zIndex), and rotation angles.
+ * For physical HP LaserJet M1005 feed in Landscape mode, rotates output 90° clockwise.
+ */
+export async function renderPlacedItemsToSheets(
+  pages: RenderedPagePreview[],
+  items: PlacedSheetItem[],
+  options: PrintJobOptions,
+  mode: 'preview' | 'print'
+): Promise<ComposedSheetResult[]> {
+  const sheetIndices = getLayoutSheetIndices(items);
+  if (sheetIndices.length === 0) {
+    return [];
+  }
+
+  const baseSize =
+    mode === 'print'
+      ? getHighResSheetSize(options.paperSize)
+      : getPreviewSheetSize(options.paperSize);
+
+  const logicalW =
+    options.orientation === 'landscape' ? baseSize.height : baseSize.width;
+  const logicalH =
+    options.orientation === 'landscape' ? baseSize.width : baseSize.height;
+
+  // Cache decoded HTMLImageElement instances per pageNumber
+  const uniquePageNumbers = Array.from(new Set(items.map((it) => it.pageNumber)));
+  const imageMap = new Map<number, HTMLImageElement>();
+  await Promise.all(
+    uniquePageNumbers.map(async (pageNum) => {
+      const page = pages.find((p) => p.pageNumber === pageNum);
+      if (!page) return;
+      const img = await loadImageFromDataUrl(page.highResDataUrl);
+      imageMap.set(pageNum, img);
+    })
+  );
+
+  const results: ComposedSheetResult[] = [];
+
+  for (let idx = 0; idx < sheetIndices.length; idx++) {
+    const sheetIdx = sheetIndices[idx];
+    const sheetItems = items
+      .filter((it) => it.sheetIndex === sheetIdx)
+      .sort((a, b) => a.zIndex - b.zIndex);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = logicalW;
+    canvas.height = logicalH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize sheet rendering canvas.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, logicalW, logicalH);
+
+    for (const item of sheetItems) {
+      const img = imageMap.get(item.pageNumber);
+      if (!img) continue;
+
+      const px = item.x * logicalW;
+      const py = item.y * logicalH;
+      const pw = item.width * logicalW;
+      const ph = item.height * logicalH;
+      const cx = px + pw / 2;
+      const cy = py + ph / 2;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      if (item.rotation !== 0) {
+        ctx.rotate((item.rotation * Math.PI) / 180);
+      }
+      ctx.drawImage(img, -pw / 2, -ph / 2, pw, ph);
+      ctx.restore();
+    }
+
+    applyXeroxToneAdjustments(canvas, options);
+
+    let outputCanvas = canvas;
+    if (mode === 'print' && options.orientation === 'landscape') {
+      const rotated = document.createElement('canvas');
+      rotated.width = baseSize.width;
+      rotated.height = baseSize.height;
+      const rCtx = rotated.getContext('2d');
+      if (!rCtx) {
+        throw new Error('Could not rotate landscape sheet for printing.');
+      }
+      rCtx.fillStyle = '#ffffff';
+      rCtx.fillRect(0, 0, rotated.width, rotated.height);
+      rCtx.translate(rotated.width, 0);
+      rCtx.rotate(Math.PI / 2);
+      rCtx.drawImage(canvas, 0, 0);
+      outputCanvas = rotated;
+    }
+
+    let rgba: number[] | undefined;
+    if (mode === 'print') {
+      const outCtx = outputCanvas.getContext('2d');
+      if (!outCtx) {
+        throw new Error('Failed to read rendered raster buffer.');
+      }
+      rgba = Array.from(
+        outCtx.getImageData(0, 0, outputCanvas.width, outputCanvas.height).data
+      );
+    }
+
+    results.push({
+      sheetNumber: idx + 1,
+      width: outputCanvas.width,
+      height: outputCanvas.height,
+      dataUrl: mode === 'preview' ? outputCanvas.toDataURL('image/png') : '',
+      pageNumbers: sheetItems.map((it) => it.pageNumber),
+      grid: { cols: 1, rows: 1 },
+      rgba,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Exports all composed free-form sheets as a multi-page PDF matching exact mm paper size.
+ */
+export async function exportPlacedItemsToPdfBlob(
+  pages: RenderedPagePreview[],
+  items: PlacedSheetItem[],
+  options: PrintJobOptions
+): Promise<Blob> {
+  const sheetIndices = getLayoutSheetIndices(items);
+  if (sheetIndices.length === 0) {
+    throw new Error('No placed items to export.');
+  }
+
+  const sheetMm = getSheetDimensionsMm(options.paperSize, options.orientation);
+  // 1 mm = 72 / 25.4 PDF points
+  const mmToPt = 72 / 25.4;
+  const pageWpt = sheetMm.width * mmToPt;
+  const pageHpt = sheetMm.height * mmToPt;
+
+  const renderedSheets = await renderPlacedItemsToSheets(
+    pages,
+    items,
+    options,
+    'preview'
+  );
+
+  // Build valid multi-page PDF containing JPEG sheet images
+  const sheetJpegs = await Promise.all(
+    renderedSheets.map(async (sheet) => {
+      const img = await loadImageFromDataUrl(sheet.dataUrl);
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0);
+      const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      const base64 = jpegDataUrl.split(',')[1];
+      const bin = atob(base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return { bytes, width: canvas.width, height: canvas.height };
+    })
+  );
+
+  const encoder = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const offsets: number[] = [];
+  let len = 0;
+
+  const pushStr = (s: string) => {
+    const b = encoder.encode(s);
+    parts.push(b);
+    len += b.length;
+  };
+  const pushBytes = (b: Uint8Array) => {
+    parts.push(b);
+    len += b.length;
+  };
+
+  pushBytes(
+    new Uint8Array([
+      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3,
+      0x0a,
+    ])
+  );
+
+  offsets.push(len);
+  pushStr(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
+
+  const pageRefs = sheetJpegs.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+  offsets.push(len);
+  pushStr(`2 0 obj\n<< /Type /Pages /Kids [${pageRefs}] /Count ${sheetJpegs.length} >>\nendobj\n`);
+
+  sheetJpegs.forEach((jpeg, i) => {
+    const pageObj = 3 + i * 3;
+    const imgObj = pageObj + 1;
+    const contentObj = pageObj + 2;
+
+    offsets.push(len);
+    pushStr(
+      `${pageObj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWpt.toFixed(2)} ${pageHpt.toFixed(2)}] /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /Contents ${contentObj} 0 R >>\nendobj\n`
+    );
+
+    offsets.push(len);
+    pushStr(
+      `${imgObj} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${jpeg.width} /Height ${jpeg.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.bytes.length} >>\nstream\n`
+    );
+    pushBytes(jpeg.bytes);
+    pushStr(`\nendstream\nendobj\n`);
+
+    const contentStream = `q\n${pageWpt.toFixed(2)} 0 0 ${pageHpt.toFixed(2)} 0 0 cm\n/Im0 Do\nQ\n`;
+    offsets.push(len);
+    pushStr(
+      `${contentObj} 0 obj\n<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream\nendobj\n`
+    );
+  });
+
+  const xrefOffset = len;
+  pushStr(`xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`);
+  for (const off of offsets) {
+    pushStr(`${String(off).padStart(10, '0')} 00000 n \n`);
+  }
+  pushStr(
+    `trailer\n<< /Size ${offsets.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+  );
+
+  const merged = new Uint8Array(new ArrayBuffer(len));
+  let offset = 0;
+  for (const part of parts) {
+    merged.set(part, offset);
+    offset += part.length;
+  }
+
+  return new Blob([merged], { type: 'application/pdf' });
 }
 
 export async function extractPageRgba(

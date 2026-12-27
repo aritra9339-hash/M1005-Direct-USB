@@ -5,8 +5,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FileDown,
   FileText,
+  Grid3x3,
   Image as ImageIcon,
+  ImagePlus,
   Layers,
   LayoutGrid,
   Maximize2,
@@ -27,19 +30,22 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { getLayoutSheetIndices } from '../lib/layoutEngine';
 import {
   formatPageSelection,
   getNUpGrid,
   hasSheetTransformOverrides,
   parsePageRange,
-  renderComposedSheets,
   renderPdfPageForZoom,
+  renderPlacedItemsToSheets,
   type ComposedSheetResult,
 } from '../lib/pclProcessor';
+import { FreeformSheetCanvas } from './FreeformSheetCanvas';
 import { PageInspectorModal } from './PageInspectorModal';
 import type {
   AppUpdateInfo,
   NUpLayout,
+  PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
   PrintProgress,
@@ -65,15 +71,26 @@ interface PrintWorkspaceProps {
   // Print props
   options: PrintJobOptions;
   onOptionsChange: (next: PrintJobOptions) => void;
+  onApplyNUpPreset: (nUp: NUpLayout) => void;
   preparedDoc: PreparedPrintDocument | null;
+  layoutItems: PlacedSheetItem[];
+  hasManualLayout: boolean;
+  onUpdateLayoutItem: (id: string, next: PlacedSheetItem, markManual?: boolean) => void;
+  onDeleteLayoutItem: (id: string) => void;
+  onReorderLayoutItem: (id: string, direction: 'forward' | 'backward') => void;
+  onResetToNUp: () => void;
+  onFitSheetToPage: (targetId: string | null, sheetIndex: number) => void;
   parseProgress: { current: number; total: number } | null;
   isPrinting: boolean;
+  isExportingPdf: boolean;
   printProgress: PrintProgress | null;
   statusMessage: { type: 'success' | 'error'; text: string } | null;
-  onFileSelected: (file: File) => void;
+  onFilesSelected: (files: File[]) => void;
+  onAddImages: (files: File[], targetSheetIndex?: number) => void;
   onLoadSamplePdf: () => void;
   onClearDocument: () => void;
   onPrintNow: () => void;
+  onExportPdf: () => void;
   // Scan props
   scanOptions: ScanOptions;
   onScanOptionsChange: (next: ScanOptions) => void;
@@ -114,15 +131,26 @@ export function PrintWorkspace({
   onToggleSimulatedCable,
   options,
   onOptionsChange,
+  onApplyNUpPreset,
   preparedDoc,
+  layoutItems,
+  hasManualLayout,
+  onUpdateLayoutItem,
+  onDeleteLayoutItem,
+  onReorderLayoutItem,
+  onResetToNUp,
+  onFitSheetToPage,
   parseProgress,
   isPrinting,
+  isExportingPdf,
   printProgress,
   statusMessage,
-  onFileSelected,
+  onFilesSelected,
+  onAddImages,
   onLoadSamplePdf,
   onClearDocument,
   onPrintNow,
+  onExportPdf,
   scanOptions,
   onScanOptionsChange,
   isScanning,
@@ -142,15 +170,17 @@ export function PrintWorkspace({
   onInstallUpdate,
 }: PrintWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const addImagesInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
   const [viewMode, setViewMode] = useState<'sheet' | 'grid' | 'single'>('sheet');
   const [gridDensity, setGridDensity] = useState<'compact' | 'large'>('compact');
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [activeSheetIndex, setActiveSheetIndex] = useState(0);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [showMarginGuides, setShowMarginGuides] = useState(true);
+  const [snapEnabled, setSnapEnabled] = useState(true);
   const [composedSheets, setComposedSheets] = useState<ComposedSheetResult[]>([]);
-  const [isComposingSheets, setIsComposingSheets] = useState(false);
   const [inlineZoom, setInlineZoom] = useState<number | 'fit'>('fit');
   const [inlineZoomedUrl, setInlineZoomedUrl] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -170,10 +200,13 @@ export function PrintWorkspace({
     [options.pageRangeMode, options.pageRangeInput, totalDocPages]
   );
 
+  const sheetIndices = useMemo(() => getLayoutSheetIndices(layoutItems), [layoutItems]);
+
   useEffect(() => {
     if (!preparedDoc) {
       setActivePageIndex(0);
       setActiveSheetIndex(0);
+      setSelectedItemId(null);
       setComposedSheets([]);
       setInspectorOpen(false);
       setInlineZoom('fit');
@@ -182,49 +215,48 @@ export function PrintWorkspace({
     }
     setActivePageIndex(0);
     setActiveSheetIndex(0);
+    setSelectedItemId(null);
     setInlineZoom('fit');
     setInlineZoomedUrl(null);
     setViewMode('sheet');
-  }, [preparedDoc?.fileName, preparedDoc?.pageCount]);
+  }, [preparedDoc?.fileName]);
 
-  // Live Sheet Preview composer (N-Up, Orientation, Scale %, Darkness, Contrast, Brightness)
   useEffect(() => {
-    if (!preparedDoc || preparedDoc.pages.length === 0) {
+    setActiveSheetIndex((idx) =>
+      sheetIndices.length === 0 ? 0 : Math.min(idx, sheetIndices.length - 1)
+    );
+  }, [sheetIndices.length]);
+
+  useEffect(() => {
+    setSelectedItemId((prev) =>
+      prev && layoutItems.some((it) => it.id === prev) ? prev : null
+    );
+  }, [layoutItems]);
+
+  // Compose exact rasterized sheet snapshots only for the Inspector modal or multi-sheet thumbnail strip
+  // (keeps FreeformSheetCanvas dragging/resizing at 60fps with zero re-encode overhead on every pixel move)
+  useEffect(() => {
+    if (!preparedDoc || layoutItems.length === 0) {
       setComposedSheets([]);
       return;
     }
-
-    const selectedPages =
-      options.pageRangeMode === 'custom'
-        ? parsedSelection.error
-          ? []
-          : parsedSelection.pages
-        : null;
-
-    if (selectedPages && selectedPages.length === 0) {
-      setComposedSheets([]);
+    if (!inspectorOpen && sheetIndices.length <= 1) {
       return;
     }
 
     let cancelled = false;
-    setIsComposingSheets(true);
+    const delay = inspectorOpen ? 0 : 180;
     const timer = window.setTimeout(() => {
-      renderComposedSheets(preparedDoc.pages, selectedPages, options, 'preview')
+      renderPlacedItemsToSheets(preparedDoc.pages, layoutItems, options, 'preview')
         .then((sheets) => {
           if (!cancelled) {
             setComposedSheets(sheets);
-            setActiveSheetIndex((idx) =>
-              Math.min(idx, Math.max(0, sheets.length - 1))
-            );
           }
         })
         .catch(() => {
           if (!cancelled) setComposedSheets([]);
-        })
-        .finally(() => {
-          if (!cancelled) setIsComposingSheets(false);
         });
-    }, 45);
+    }, delay);
 
     return () => {
       cancelled = true;
@@ -232,17 +264,15 @@ export function PrintWorkspace({
     };
   }, [
     preparedDoc,
-    parsedSelection.pages,
-    parsedSelection.error,
-    options.pageRangeMode,
+    layoutItems,
+    inspectorOpen,
+    sheetIndices.length,
     options.paperSize,
     options.grayscale,
     options.darkness,
     options.contrast,
     options.brightness,
-    options.scalePercent,
     options.orientation,
-    options.nUp,
   ]);
 
   useEffect(() => {
@@ -285,9 +315,9 @@ export function PrintWorkspace({
     if (activeTab !== 'print') {
       onTabChange('print');
     }
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      onFileSelected(file);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length > 0) {
+      onFilesSelected(files);
     }
   };
 
@@ -315,9 +345,17 @@ export function PrintWorkspace({
   };
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onFileSelected(file);
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) {
+      onFilesSelected(files);
+    }
+    e.target.value = '';
+  };
+
+  const handleAddImagesInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) {
+      onAddImages(files, activeSheetIdx);
     }
     e.target.value = '';
   };
@@ -332,21 +370,19 @@ export function PrintWorkspace({
     Boolean(preparedDoc) &&
     usbStatus.connected &&
     !isParsing &&
-    !isPrinting;
+    !isPrinting &&
+    (!hasManualLayout || layoutItems.length > 0);
   const canScan = usbStatus.connected && !isScanning;
 
   const pages = preparedDoc?.pages ?? [];
   const safeIndex = Math.min(activePageIndex, Math.max(0, pages.length - 1));
-  const safeSheetIndex = Math.min(activeSheetIndex, Math.max(0, composedSheets.length - 1));
-  const activeComposedSheet = composedSheets[safeSheetIndex] ?? null;
+  const safeSheetIndex = Math.min(activeSheetIndex, Math.max(0, sheetIndices.length - 1));
+  const activeSheetIdx = sheetIndices[safeSheetIndex] ?? 0;
   const focusedPage = pages[safeIndex] ?? null;
   const nUpGrid = getNUpGrid(options.nUp, options.orientation);
   const hasToneOrLayoutOverrides = hasSheetTransformOverrides(options);
   const filterClass = options.grayscale ? 'grayscale contrast-[1.06]' : '';
-  const estimatedSheetCount = Math.max(
-    1,
-    Math.ceil(Math.max(1, parsedSelection.pages.length) / nUpGrid.perSheet)
-  );
+  const estimatedSheetCount = Math.max(1, sheetIndices.length);
 
   const handleSwitchToAllPages = () => {
     onOptionsChange({
@@ -424,9 +460,9 @@ export function PrintWorkspace({
   const sheetInspectorDoc: PreparedPrintDocument | null =
     preparedDoc && composedSheets.length > 0
       ? {
-          fileName: `${preparedDoc.fileName} (${options.nUp}, ${
-            options.orientation === 'landscape' ? 'Landscape' : 'Portrait'
-          })`,
+          fileName: `${preparedDoc.fileName} (${
+            hasManualLayout ? 'Custom layout' : options.nUp
+          }, ${options.orientation === 'landscape' ? 'Landscape' : 'Portrait'})`,
           fileSize: preparedDoc.fileSize,
           mimeType: 'image/png',
           pageCount: composedSheets.length,
@@ -479,8 +515,17 @@ export function PrintWorkspace({
       <input
         ref={fileInputRef}
         type="file"
+        multiple
         accept=".pdf,image/png,image/jpeg,image/webp,image/gif,image/bmp,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.log,.ini,.conf,.html,.htm,.rtf"
         onChange={handleFileInput}
+        className="hidden"
+      />
+      <input
+        ref={addImagesInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
+        onChange={handleAddImagesInput}
         className="hidden"
       />
 
@@ -643,10 +688,10 @@ export function PrintWorkspace({
                     aria-hidden="true"
                   />
                   <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                    Drop PDF, image, or document
+                    Drop PDF, images, or document
                   </p>
                   <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-                    PDF, PNG/JPEG, TXT, MD, CSV, RTF
+                    PDF, multiple PNG/JPEG, TXT, MD, CSV, RTF
                   </p>
                 </div>
 
@@ -692,14 +737,25 @@ export function PrintWorkspace({
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={onClearDocument}
-                      aria-label="Remove document"
-                      className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => addImagesInputRef.current?.click()}
+                        title="Add images onto current sheet"
+                        className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Add</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onClearDocument}
+                        aria-label="Remove document"
+                        className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1024,14 +1080,14 @@ export function PrintWorkspace({
                     </div>
                   </div>
 
-                  {/* N-Up / Macro Layout */}
+                  {/* N-Up / Macro Layout Preset */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
                         Pages per Sheet (N-Up)
                       </span>
-                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                        {nUpGrid.perSheet} / sheet
+                      <span className="text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
+                        {hasManualLayout ? 'Custom layout' : `${nUpGrid.perSheet} / sheet`}
                       </span>
                     </div>
                     <div className="grid grid-cols-5 gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800">
@@ -1039,11 +1095,13 @@ export function PrintWorkspace({
                         <button
                           key={preset.id}
                           type="button"
-                          title={preset.title}
-                          onClick={() => onOptionsChange({ ...options, nUp: preset.id })}
+                          title={`Arrange pages in ${preset.title} grid`}
+                          onClick={() => onApplyNUpPreset(preset.id)}
                           className={`py-1 text-[11px] font-medium tabular-nums rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-                            options.nUp === preset.id
+                            options.nUp === preset.id && !hasManualLayout
                               ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                              : options.nUp === preset.id && hasManualLayout
+                              ? 'bg-white/70 dark:bg-zinc-800/70 text-zinc-700 dark:text-zinc-300'
                               : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
                           }`}
                         >
@@ -1051,16 +1109,26 @@ export function PrintWorkspace({
                         </button>
                       ))}
                     </div>
+                    {hasManualLayout && preparedDoc && (
+                      <button
+                        type="button"
+                        onClick={onResetToNUp}
+                        className="w-full flex items-center justify-center gap-1.5 py-1.5 text-[11px] font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                      >
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                        <span>Reset to N-up Grid</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Scale / Zoom (%) */}
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
+                    <div className="flex items-center justify-between text-xs gap-2">
                       <label htmlFor="scale-slider" className="font-medium text-zinc-700 dark:text-zinc-300">
                         Page Scale
                       </label>
                       <span className="font-medium text-zinc-900 dark:text-zinc-100 tabular-nums">
-                        {options.scalePercent}%
+                        {hasManualLayout ? 'Manual' : `${options.scalePercent}%`}
                       </span>
                     </div>
                     <input
@@ -1070,13 +1138,19 @@ export function PrintWorkspace({
                       max={150}
                       step={5}
                       value={options.scalePercent}
+                      disabled={hasManualLayout}
+                      title={
+                        hasManualLayout
+                          ? 'Manual item sizes are preserved. Click Reset to N-up Grid to apply uniform scale.'
+                          : 'Uniform scale inside N-up grid slots'
+                      }
                       onChange={(e) =>
                         onOptionsChange({
                           ...options,
                           scalePercent: Number(e.target.value),
                         })
                       }
-                      className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer"
+                      className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     />
                   </div>
 
@@ -1305,8 +1379,8 @@ export function PrintWorkspace({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs text-zinc-600 dark:text-zinc-300 tabular-nums">
                     <span>
-                      Printing {options.nUp === '1-up' ? 'page' : 'sheet'} {printProgress.currentPage} of{' '}
-                      {printProgress.totalPages}
+                      Printing {options.nUp === '1-up' && !hasManualLayout ? 'page' : 'sheet'}{' '}
+                      {printProgress.currentPage} of {printProgress.totalPages}
                     </span>
                     <span>{printProgress.percent}%</span>
                   </div>
@@ -1348,7 +1422,7 @@ export function PrintWorkspace({
                 <span>
                   {isPrinting
                     ? 'Printing...'
-                    : preparedDoc && options.nUp !== '1-up' && isPageRangeValid
+                    : preparedDoc && (options.nUp !== '1-up' || hasManualLayout) && sheetIndices.length > 0
                     ? `Print ${estimatedSheetCount} ${
                         estimatedSheetCount === 1 ? 'Sheet' : 'Sheets'
                       }`
@@ -1426,10 +1500,10 @@ export function PrintWorkspace({
                   <span className="hidden md:inline text-xs text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap shrink-0">
                     {options.paperSize.toUpperCase()} ·{' '}
                     {options.orientation === 'landscape' ? 'Landscape' : 'Portrait'} ·{' '}
-                    {options.nUp} · {options.scalePercent}%
-                    {viewMode === 'sheet' && composedSheets.length > 0
-                      ? ` · ${composedSheets.length} ${
-                          composedSheets.length === 1 ? 'Sheet' : 'Sheets'
+                    {hasManualLayout ? 'Custom' : options.nUp}
+                    {viewMode === 'sheet' && sheetIndices.length > 0
+                      ? ` · ${sheetIndices.length} ${
+                          sheetIndices.length === 1 ? 'Sheet' : 'Sheets'
                         }`
                       : options.pageRangeMode === 'custom'
                       ? ` · ${parsedSelection.pages.length}/${preparedDoc.pageCount} Selected`
@@ -1482,43 +1556,32 @@ export function PrintWorkspace({
                     </div>
                   )}
 
-                  {viewMode === 'sheet' && (
-                    <button
-                      type="button"
-                      onClick={() => setShowMarginGuides((v) => !v)}
-                      aria-pressed={showMarginGuides}
-                      className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
-                        showMarginGuides
-                          ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
-                          : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                      }`}
-                    >
-                      <span>Margins</span>
-                    </button>
-                  )}
-
-                  {viewMode === 'sheet' && composedSheets.length > 1 && (
+                  {viewMode === 'sheet' && sheetIndices.length > 1 && (
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
                         disabled={safeSheetIndex === 0}
-                        onClick={() => setActiveSheetIndex((i) => Math.max(0, i - 1))}
+                        onClick={() => {
+                          setSelectedItemId(null);
+                          setActiveSheetIndex((i) => Math.max(0, i - 1));
+                        }}
                         aria-label="Previous sheet"
                         className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none transition-colors"
                       >
                         <ChevronLeft className="w-4 h-4" aria-hidden="true" />
                       </button>
                       <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 tabular-nums whitespace-nowrap">
-                        {safeSheetIndex + 1} / {composedSheets.length}
+                        {safeSheetIndex + 1} / {sheetIndices.length}
                       </span>
                       <button
                         type="button"
-                        disabled={safeSheetIndex >= composedSheets.length - 1}
-                        onClick={() =>
+                        disabled={safeSheetIndex >= sheetIndices.length - 1}
+                        onClick={() => {
+                          setSelectedItemId(null);
                           setActiveSheetIndex((i) =>
-                            Math.min(composedSheets.length - 1, i + 1)
-                          )
-                        }
+                            Math.min(sheetIndices.length - 1, i + 1)
+                          );
+                        }}
                         aria-label="Next sheet"
                         className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none transition-colors"
                       >
@@ -1668,92 +1731,178 @@ export function PrintWorkspace({
 
               {viewMode === 'sheet' ? (
                 <div className="flex-1 flex flex-col min-h-0">
-                  <div className="flex-1 overflow-auto p-6 lg:p-8 flex items-center justify-center min-h-0">
-                    {options.pageRangeMode === 'custom' && parsedSelection.pages.length === 0 ? (
+                  {/* Layout Controls Bar */}
+                  <div className="px-6 py-2 border-b border-zinc-200/80 dark:border-zinc-800 bg-white/90 dark:bg-[#1C1C1E]/90 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setSnapEnabled((v) => !v)}
+                        aria-pressed={snapEnabled}
+                        title="Toggle 10mm snap grid and center/margin/edge alignment guides (hold Alt to bypass temporarily)"
+                        className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                          snapEnabled
+                            ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/35 text-blue-700 dark:text-blue-300'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <Grid3x3 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Snap</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowMarginGuides((v) => !v)}
+                        aria-pressed={showMarginGuides}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                          showMarginGuides
+                            ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/35 text-blue-700 dark:text-blue-300'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <span>Margins</span>
+                      </button>
+
+                      <span aria-hidden="true" className="hidden sm:block h-4 w-px bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
+
+                      <button
+                        type="button"
+                        disabled={layoutItems.length === 0}
+                        onClick={() => onFitSheetToPage(selectedItemId, activeSheetIdx)}
+                        title={
+                          selectedItemId
+                            ? 'Fit selected item to printable page area'
+                            : 'Fit top item on sheet to printable page area'
+                        }
+                        className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Fit to Page</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={onResetToNUp}
+                        title="Rearrange items back into the selected N-up grid preset"
+                        className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                          hasManualLayout
+                            ? 'border-amber-400/80 dark:border-amber-600/70 bg-amber-50/90 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-950/55'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Reset Grid</span>
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => addImagesInputRef.current?.click()}
+                        className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Add Image</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isExportingPdf || layoutItems.length === 0}
+                        onClick={onExportPdf}
+                        title="Export exact sheet layout as a multi-page PDF"
+                        className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{isExportingPdf ? 'Exporting...' : 'Save PDF'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {options.pageRangeMode === 'custom' &&
+                  parsedSelection.pages.length === 0 &&
+                  layoutItems.length === 0 ? (
+                    <div className="flex-1 flex items-center justify-center p-8 min-h-0">
                       <div className="max-w-sm w-full rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 bg-white/80 dark:bg-zinc-900/70 p-8 text-center space-y-2">
                         <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                           No Pages Selected
                         </p>
                         <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                          Custom page selection starts blank. Check pages in the sidebar or switch to Pages view to preview output sheets.
+                          Custom page selection starts blank. Check pages in the sidebar or switch to Pages view to place them on the sheet.
                         </p>
                       </div>
-                    ) : activeComposedSheet ? (
-                      <div
-                        style={
-                          inlineZoom === 'fit'
-                            ? undefined
-                            : {
-                                width: `${Math.round((sheetBaseWidth * inlineZoom) / 100)}px`,
-                              }
-                        }
-                        onClick={() => openInspector(safeSheetIndex)}
-                        title="Click to open full-screen Sheet Inspector"
-                        className={`relative bg-white rounded-md border border-zinc-300/90 dark:border-zinc-700 shadow-[0_6px_24px_rgba(0,0,0,0.09)] overflow-hidden cursor-zoom-in ${
-                          inlineZoom === 'fit'
-                            ? 'inline-flex max-h-full max-w-full'
-                            : 'shrink-0 my-auto'
-                        }`}
-                      >
-                        <img
-                          src={activeComposedSheet.dataUrl}
-                          alt={`Composed Sheet ${activeComposedSheet.sheetNumber}`}
-                          className={`block select-none ${
-                            inlineZoom === 'fit'
-                              ? composedSheets.length > 1
-                                ? 'max-h-[calc(100vh-15.5rem)] max-w-full w-auto h-auto object-contain'
-                                : 'max-h-[calc(100vh-8.5rem)] max-w-full w-auto h-auto object-contain'
-                              : 'w-full h-auto'
-                          }`}
-                        />
-                        {showMarginGuides && (
-                          <div
-                            aria-hidden="true"
-                            className="pointer-events-none absolute inset-x-[1.8%] inset-y-[1.4%] border border-dashed border-blue-500/45"
-                          />
-                        )}
-                      </div>
-                    ) : (
-                      <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                        {isComposingSheets ? 'Updating sheet preview...' : 'Preparing sheet preview...'}
-                      </div>
-                    )}
-                  </div>
+                    </div>
+                  ) : (
+                    <FreeformSheetCanvas
+                      pages={pages}
+                      items={layoutItems}
+                      activeSheetIndex={activeSheetIdx}
+                      selectedItemId={selectedItemId}
+                      onSelectItem={setSelectedItemId}
+                      onUpdateItem={onUpdateLayoutItem}
+                      onDeleteItem={onDeleteLayoutItem}
+                      onReorderItem={onReorderLayoutItem}
+                      onResetToNUp={onResetToNUp}
+                      options={options}
+                      zoom={inlineZoom}
+                      showMargins={showMarginGuides}
+                      snapEnabled={snapEnabled}
+                      hasMultipleSheets={sheetIndices.length > 1}
+                    />
+                  )}
 
-                  {composedSheets.length > 1 && (
+                  {sheetIndices.length > 1 && (
                     <div className="border-t border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#1C1C1E] px-6 py-3 shrink-0">
                       <div className="flex items-center gap-3 overflow-x-auto pb-1">
-                        {composedSheets.map((sheet, idx) => (
-                          <button
-                            key={sheet.sheetNumber}
-                            type="button"
-                            onClick={() => setActiveSheetIndex(idx)}
-                            className="flex flex-col items-center gap-1 shrink-0 focus-visible:outline-none"
-                          >
-                            <div
-                              className={`w-16 bg-white rounded overflow-hidden border transition-all ${
-                                safeSheetIndex === idx
-                                  ? 'border-blue-500 shadow-xs'
-                                  : 'border-zinc-200 dark:border-zinc-700 opacity-80 hover:opacity-100'
-                              }`}
+                        {sheetIndices.map((sheetIdx, idx) => {
+                          const thumb = composedSheets[idx];
+                          return (
+                            <button
+                              key={sheetIdx}
+                              type="button"
+                              onClick={() => {
+                                setSelectedItemId(null);
+                                setActiveSheetIndex(idx);
+                              }}
+                              className="flex flex-col items-center gap-1 shrink-0 focus-visible:outline-none"
                             >
-                              <img
-                                src={sheet.dataUrl}
-                                alt={`Sheet ${sheet.sheetNumber}`}
-                                className="w-full h-auto block select-none"
-                              />
-                            </div>
-                            <span
-                              className={`text-[11px] tabular-nums ${
-                                safeSheetIndex === idx
-                                  ? 'font-semibold text-blue-600 dark:text-blue-400'
-                                  : 'text-zinc-500 dark:text-zinc-400'
-                              }`}
-                            >
-                              Sheet {sheet.sheetNumber}
-                            </span>
-                          </button>
-                        ))}
+                              <div
+                                className={`bg-white rounded overflow-hidden border transition-all flex items-center justify-center ${
+                                  options.orientation === 'landscape'
+                                    ? options.paperSize === 'letter'
+                                      ? 'w-20 aspect-[11/8.5]'
+                                      : 'w-20 aspect-[297/210]'
+                                    : options.paperSize === 'letter'
+                                    ? 'w-14 aspect-[8.5/11]'
+                                    : 'w-14 aspect-[210/297]'
+                                } ${
+                                  safeSheetIndex === idx
+                                    ? 'border-blue-500 shadow-xs'
+                                    : 'border-zinc-200 dark:border-zinc-700 opacity-80 hover:opacity-100'
+                                }`}
+                              >
+                                {thumb ? (
+                                  <img
+                                    src={thumb.dataUrl}
+                                    alt={`Sheet ${idx + 1}`}
+                                    className="w-full h-full object-contain block select-none"
+                                  />
+                                ) : (
+                                  <span className="text-[10px] font-medium text-zinc-400 tabular-nums">
+                                    {idx + 1}
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`text-[11px] tabular-nums ${
+                                  safeSheetIndex === idx
+                                    ? 'font-semibold text-blue-600 dark:text-blue-400'
+                                    : 'text-zinc-500 dark:text-zinc-400'
+                                }`}
+                              >
+                                Sheet {idx + 1}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   )}

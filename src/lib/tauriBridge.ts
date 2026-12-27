@@ -4,9 +4,11 @@ import {
   hasSheetTransformOverrides,
   parsePageRange,
   renderComposedSheets,
+  renderPlacedItemsToSheets,
 } from './pclProcessor';
 import type {
   AppUpdateInfo,
+  PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
   PrintProgress,
@@ -131,14 +133,16 @@ export async function executeDirectPrint(
   options: PrintJobOptions,
   usbStatus: UsbDeviceStatus,
   webUsbDevice: WebUsbDevice | null,
-  onProgress: (p: PrintProgress) => void
+  onProgress: (p: PrintProgress) => void,
+  layoutItems?: PlacedSheetItem[],
+  useCustomLayout = false
 ): Promise<{ pagesPrinted: number }> {
   if (!usbStatus.connected) {
     throw new Error('Printer is disconnected. Connect the USB cable to print.');
   }
 
   let selectedPageNumbers: number[] | null = null;
-  if (options.pageRangeMode === 'custom') {
+  if (!useCustomLayout && options.pageRangeMode === 'custom') {
     const parsed = parsePageRange(options.pageRangeInput, doc.pageCount);
     if (parsed.error) {
       throw new Error(parsed.error);
@@ -149,7 +153,12 @@ export async function executeDirectPrint(
     selectedPageNumbers = parsed.pages;
   }
 
+  if (useCustomLayout && (!layoutItems || layoutItems.length === 0)) {
+    throw new Error('No placed items on any sheet. Add or reset items before printing.');
+  }
+
   const useComposedSheets =
+    useCustomLayout ||
     !doc.isNativePrintFile ||
     !doc.rawBytes ||
     doc.rawBytes.length === 0 ||
@@ -162,12 +171,11 @@ export async function executeDirectPrint(
       null;
 
     if (useComposedSheets) {
-      const composed = await renderComposedSheets(
-        doc.pages,
-        selectedPageNumbers,
-        options,
-        'print'
-      );
+      const composed =
+        useCustomLayout && layoutItems
+          ? await renderPlacedItemsToSheets(doc.pages, layoutItems, options, 'print')
+          : await renderComposedSheets(doc.pages, selectedPageNumbers, options, 'print');
+
       if (composed.length === 0) {
         throw new Error('No sheets produced for printing.');
       }
@@ -176,7 +184,7 @@ export async function executeDirectPrint(
         height: s.height,
         rgba: s.rgba ?? [],
       }));
-      // Pages have already been filtered and arranged onto sheets
+      // Pages have already been filtered, placed, rotated, and toned onto sheets
       selectedPagesArg = null;
     } else {
       fileBytesArg = Array.from(doc.rawBytes);
@@ -191,6 +199,8 @@ export async function executeDirectPrint(
       paperSize: options.paperSize,
       selectedPages: selectedPagesArg,
       useComposedSheets,
+      useCustomLayout,
+      placedItemCount: layoutItems ? layoutItems.length : 0,
       fileByteCount: fileBytesArg ? fileBytesArg.length : 0,
       rasterPageCount: rasterPagesArg ? rasterPagesArg.length : 0,
     });
@@ -217,12 +227,10 @@ export async function executeDirectPrint(
   let totalPagesToPrint: number;
 
   if (useComposedSheets) {
-    const composed = await renderComposedSheets(
-      doc.pages,
-      selectedPageNumbers,
-      options,
-      'print'
-    );
+    const composed =
+      useCustomLayout && layoutItems
+        ? await renderPlacedItemsToSheets(doc.pages, layoutItems, options, 'print')
+        : await renderComposedSheets(doc.pages, selectedPageNumbers, options, 'print');
     precomposedRasters = composed.map((s) => ({
       width: s.width,
       height: s.height,

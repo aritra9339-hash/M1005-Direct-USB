@@ -1,11 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PrintWorkspace } from './components/PrintWorkspace';
 import {
+  buildNUpPlacedItems,
+  fitItemToSheet,
+  getLayoutSheetIndices,
+  getSheetDimensionsMm,
+  reconcileItemsWithPageSelection,
+  reprojectItemsForPaperChange,
+} from './lib/layoutEngine';
+import {
+  appendImagesToDocument,
   createSampleDocumentPdf,
   dataUrlToPngFile,
-  getNUpGrid,
+  exportPlacedItemsToPdfBlob,
+  isAnyImageFile,
   isSupportedUploadFile,
   parsePageRange,
+  prepareMultipleImagesDocument,
   preparePrintDocument,
 } from './lib/pclProcessor';
 import {
@@ -22,6 +33,8 @@ import {
 } from './lib/tauriBridge';
 import type {
   AppUpdateInfo,
+  NUpLayout,
+  PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
   PrintProgress,
@@ -64,12 +77,16 @@ export default function App() {
     nUp: '1-up',
   });
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedMultiImages, setSelectedMultiImages] = useState<File[] | null>(null);
   const [preparedDoc, setPreparedDoc] = useState<PreparedPrintDocument | null>(null);
+  const [layoutItems, setLayoutItems] = useState<PlacedSheetItem[]>([]);
+  const [hasManualLayout, setHasManualLayout] = useState(false);
   const [parseProgress, setParseProgress] = useState<{
     current: number;
     total: number;
   } | null>(null);
   const [isPrinting, setIsPrinting] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [printProgress, setPrintProgress] = useState<PrintProgress | null>(null);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
@@ -96,9 +113,27 @@ export default function App() {
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
 
+  const prevPaperRef = useRef({
+    paperSize: printOptions.paperSize,
+    orientation: printOptions.orientation,
+  });
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  // Keep @page print CSS synced with selected A4/Letter & Portrait/Landscape
+  useEffect(() => {
+    const styleId = 'm1005-dynamic-page-style';
+    let el = document.getElementById(styleId) as HTMLStyleElement | null;
+    if (!el) {
+      el = document.createElement('style');
+      el.id = styleId;
+      document.head.appendChild(el);
+    }
+    const sizeToken = printOptions.paperSize === 'letter' ? 'letter' : 'A4';
+    el.textContent = `@page { size: ${sizeToken} ${printOptions.orientation}; margin: 0; }`;
+  }, [printOptions.paperSize, printOptions.orientation]);
 
   // Load saved scans & silently probe for releases in Tauri
   useEffect(() => {
@@ -182,35 +217,63 @@ export default function App() {
     };
   }, [tauriMode]);
 
+  // Parse selected single file OR multiple image files
   const parseRef = useRef(0);
   useEffect(() => {
-    if (!selectedFile) {
+    if (!selectedFile && (!selectedMultiImages || selectedMultiImages.length === 0)) {
       setPreparedDoc(null);
+      setLayoutItems([]);
+      setHasManualLayout(false);
       setParseProgress(null);
       return;
     }
 
     const requestId = ++parseRef.current;
-    setParseProgress({ current: 1, total: 1 });
+    setParseProgress({ current: 1, total: selectedMultiImages?.length ?? 1 });
     setStatusMessage(null);
 
-    preparePrintDocument(
-      selectedFile,
-      { paperSize: printOptions.paperSize },
-      (current, total) => {
-        if (parseRef.current === requestId) {
-          setParseProgress({ current, total });
-        }
-      }
-    )
+    const task =
+      selectedMultiImages && selectedMultiImages.length > 0
+        ? prepareMultipleImagesDocument(
+            selectedMultiImages,
+            printOptions.paperSize,
+            (current, total) => {
+              if (parseRef.current === requestId) {
+                setParseProgress({ current, total });
+              }
+            }
+          )
+        : preparePrintDocument(
+            selectedFile!,
+            { paperSize: printOptions.paperSize },
+            (current, total) => {
+              if (parseRef.current === requestId) {
+                setParseProgress({ current, total });
+              }
+            }
+          );
+
+    task
       .then((doc) => {
         if (parseRef.current === requestId) {
           setPreparedDoc(doc);
+          // Initialize N-up starting layout cleanly ONLY when a brand-new document loads
+          setHasManualLayout(false);
+          setLayoutItems(
+            buildNUpPlacedItems(doc.pages, null, {
+              paperSize: printOptions.paperSize,
+              orientation: printOptions.orientation,
+              nUp: printOptions.nUp,
+              scalePercent: printOptions.scalePercent,
+            })
+          );
         }
       })
       .catch((err) => {
         if (parseRef.current === requestId) {
           setPreparedDoc(null);
+          setLayoutItems([]);
+          setHasManualLayout(false);
           setStatusMessage({
             type: 'error',
             text: extractErrorMessage(err, 'Unable to open document.'),
@@ -222,26 +285,186 @@ export default function App() {
           setParseProgress(null);
         }
       });
-  }, [selectedFile, printOptions.paperSize]);
+    // Intentionally NOT re-parsing when paperSize/orientation changes if user already has a doc loaded;
+    // paper changes reproject existing placed items cleanly without losing manual layout!
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFile, selectedMultiImages]);
 
-  const handleFileSelected = useCallback((file: File) => {
-    if (!isSupportedUploadFile(file)) {
+  // Synchronize layoutItems when paper size, orientation, scale, or custom page selection changes
+  useEffect(() => {
+    const prevPaper = prevPaperRef.current;
+    const paperChanged =
+      prevPaper.paperSize !== printOptions.paperSize ||
+      prevPaper.orientation !== printOptions.orientation;
+    prevPaperRef.current = {
+      paperSize: printOptions.paperSize,
+      orientation: printOptions.orientation,
+    };
+
+    if (!preparedDoc || preparedDoc.pages.length === 0) return;
+
+    const selectedPages =
+      printOptions.pageRangeMode === 'custom'
+        ? (() => {
+            const parsed = parsePageRange(printOptions.pageRangeInput, preparedDoc.pageCount);
+            return parsed.error ? [] : parsed.pages;
+          })()
+        : Array.from({ length: preparedDoc.pageCount }, (_, i) => preparedDoc.pages[i]?.pageNumber ?? i + 1);
+
+    if (hasManualLayout) {
+      setLayoutItems((prev) => {
+        let next = paperChanged
+          ? reprojectItemsForPaperChange(
+              prev,
+              prevPaper.paperSize,
+              prevPaper.orientation,
+              printOptions.paperSize,
+              printOptions.orientation
+            )
+          : prev;
+
+        next = reconcileItemsWithPageSelection(
+          next,
+          preparedDoc.pages,
+          selectedPages,
+          { paperSize: printOptions.paperSize, orientation: printOptions.orientation },
+          0
+        );
+        return next;
+      });
+    } else {
+      setLayoutItems(
+        buildNUpPlacedItems(preparedDoc.pages, selectedPages, {
+          paperSize: printOptions.paperSize,
+          orientation: printOptions.orientation,
+          nUp: printOptions.nUp,
+          scalePercent: printOptions.scalePercent,
+        })
+      );
+    }
+  }, [
+    preparedDoc,
+    hasManualLayout,
+    printOptions.paperSize,
+    printOptions.orientation,
+    printOptions.nUp,
+    printOptions.scalePercent,
+    printOptions.pageRangeMode,
+    printOptions.pageRangeInput,
+  ]);
+
+  const handleFilesSelected = useCallback((files: File[]) => {
+    if (files.length === 0) return;
+
+    if (files.length === 1) {
+      const file = files[0];
+      if (!isSupportedUploadFile(file)) {
+        setStatusMessage({
+          type: 'error',
+          text: 'Please choose a PDF, image (PNG/JPEG/WebP), or document (.txt, .md, .csv, .rtf, .html).',
+        });
+        return;
+      }
+      setStatusMessage(null);
+      setPrintProgress(null);
+      setHasManualLayout(false);
+      setPrintOptions((prev) => ({
+        ...prev,
+        pageRangeMode: 'all',
+        pageRangeInput: '',
+      }));
+      setSelectedMultiImages(null);
+      setSelectedFile(file);
+      return;
+    }
+
+    const imageFiles = files.filter((f) => isAnyImageFile(f));
+    if (imageFiles.length === 0) {
       setStatusMessage({
         type: 'error',
-        text: 'Please choose a PDF, image (PNG/JPEG/WebP), or document (.txt, .md, .csv, .rtf, .html).',
+        text: 'Select a single PDF/document or multiple image files (PNG, JPEG, WebP, GIF, BMP).',
       });
       return;
     }
 
+    const suggestedNUp: NUpLayout =
+      imageFiles.length === 2
+        ? '2x1'
+        : imageFiles.length <= 4
+        ? '2x2'
+        : imageFiles.length <= 9
+        ? '3x3'
+        : '3x4';
+
     setStatusMessage(null);
     setPrintProgress(null);
+    setHasManualLayout(false);
     setPrintOptions((prev) => ({
       ...prev,
+      nUp: suggestedNUp,
       pageRangeMode: 'all',
       pageRangeInput: '',
     }));
-    setSelectedFile(file);
+    setSelectedFile(null);
+    setSelectedMultiImages(imageFiles);
   }, []);
+
+  const handleFileSelected = useCallback(
+    (file: File) => {
+      handleFilesSelected([file]);
+    },
+    [handleFilesSelected]
+  );
+
+  const handleAddImagesToCanvas = useCallback(
+    async (files: File[], targetSheetIndex = 0) => {
+      const imageFiles = files.filter((f) => isAnyImageFile(f));
+      if (imageFiles.length === 0) {
+        setStatusMessage({
+          type: 'error',
+          text: 'Choose image files (PNG, JPEG, WebP, GIF, BMP) to add onto the sheet.',
+        });
+        return;
+      }
+
+      if (!preparedDoc) {
+        handleFilesSelected(imageFiles);
+        return;
+      }
+
+      try {
+        const { doc: updatedDoc, addedPageNumbers } = await appendImagesToDocument(
+          preparedDoc,
+          imageFiles,
+          printOptions.paperSize
+        );
+        setPreparedDoc(updatedDoc);
+        setHasManualLayout(true);
+        setLayoutItems((prev) =>
+          reconcileItemsWithPageSelection(
+            prev,
+            updatedDoc.pages,
+            [
+              ...prev.map((it) => it.pageNumber),
+              ...addedPageNumbers,
+            ],
+            { paperSize: printOptions.paperSize, orientation: printOptions.orientation },
+            targetSheetIndex
+          )
+        );
+        setStatusMessage({
+          type: 'success',
+          text: `Added ${imageFiles.length} ${imageFiles.length === 1 ? 'image' : 'images'} to Sheet ${targetSheetIndex + 1}.`,
+        });
+      } catch (err) {
+        setStatusMessage({
+          type: 'error',
+          text: extractErrorMessage(err, 'Unable to add images to sheet.'),
+        });
+      }
+    },
+    [handleFilesSelected, preparedDoc, printOptions.orientation, printOptions.paperSize]
+  );
 
   const handleLoadSamplePdf = useCallback(() => {
     const samplePdf = createSampleDocumentPdf();
@@ -276,11 +499,156 @@ export default function App() {
     setStatusMessage((prev) => (prev?.type === 'error' ? null : prev));
   }, []);
 
+  const handleApplyNUpPreset = useCallback(
+    (nUp: NUpLayout) => {
+      setPrintOptions((prev) => ({ ...prev, nUp }));
+      if (!preparedDoc) return;
+      const selectedPages =
+        printOptions.pageRangeMode === 'custom'
+          ? (() => {
+              const parsed = parsePageRange(printOptions.pageRangeInput, preparedDoc.pageCount);
+              return parsed.error ? [] : parsed.pages;
+            })()
+          : null;
+      setHasManualLayout(false);
+      setLayoutItems(
+        buildNUpPlacedItems(preparedDoc.pages, selectedPages, {
+          paperSize: printOptions.paperSize,
+          orientation: printOptions.orientation,
+          nUp,
+          scalePercent: printOptions.scalePercent,
+        })
+      );
+    },
+    [
+      preparedDoc,
+      printOptions.orientation,
+      printOptions.pageRangeInput,
+      printOptions.pageRangeMode,
+      printOptions.paperSize,
+      printOptions.scalePercent,
+    ]
+  );
+
+  const handleResetToNUp = useCallback(() => {
+    if (!preparedDoc) return;
+    const selectedPages =
+      printOptions.pageRangeMode === 'custom'
+        ? (() => {
+            const parsed = parsePageRange(printOptions.pageRangeInput, preparedDoc.pageCount);
+            return parsed.error ? [] : parsed.pages;
+          })()
+        : null;
+    setHasManualLayout(false);
+    setLayoutItems(
+      buildNUpPlacedItems(preparedDoc.pages, selectedPages, {
+        paperSize: printOptions.paperSize,
+        orientation: printOptions.orientation,
+        nUp: printOptions.nUp,
+        scalePercent: printOptions.scalePercent,
+      })
+    );
+  }, [
+    preparedDoc,
+    printOptions.nUp,
+    printOptions.orientation,
+    printOptions.pageRangeInput,
+    printOptions.pageRangeMode,
+    printOptions.paperSize,
+    printOptions.scalePercent,
+  ]);
+
+  const handleUpdateLayoutItem = useCallback(
+    (id: string, next: PlacedSheetItem, markManual = true) => {
+      if (markManual) setHasManualLayout(true);
+      setLayoutItems((prev) => prev.map((it) => (it.id === id ? next : it)));
+    },
+    []
+  );
+
+  const handleDeleteLayoutItem = useCallback((id: string) => {
+    setHasManualLayout(true);
+    setLayoutItems((prev) => prev.filter((it) => it.id !== id));
+  }, []);
+
+  const handleReorderLayoutItem = useCallback(
+    (id: string, direction: 'forward' | 'backward') => {
+      setHasManualLayout(true);
+      setLayoutItems((prev) => {
+        const target = prev.find((it) => it.id === id);
+        if (!target) return prev;
+        const sheetItems = prev
+          .filter((it) => it.sheetIndex === target.sheetIndex)
+          .sort((a, b) => a.zIndex - b.zIndex);
+        const idx = sheetItems.findIndex((it) => it.id === id);
+        if (idx === -1) return prev;
+        const swapIdx = direction === 'forward' ? idx + 1 : idx - 1;
+        if (swapIdx < 0 || swapIdx >= sheetItems.length) return prev;
+
+        const reordered = [...sheetItems];
+        const [moved] = reordered.splice(idx, 1);
+        reordered.splice(swapIdx, 0, moved);
+        const zMap = new Map(reordered.map((it, i) => [it.id, i + 1]));
+
+        return prev.map((it) =>
+          zMap.has(it.id) ? { ...it, zIndex: zMap.get(it.id)! } : it
+        );
+      });
+    },
+    []
+  );
+
+  const handleFitSheetToPage = useCallback((targetId: string | null, sheetIndex: number) => {
+    setHasManualLayout(true);
+    setLayoutItems((prev) => {
+      if (targetId) {
+        return prev.map((it) => (it.id === targetId ? fitItemToSheet(it) : it));
+      }
+      const firstOnSheet = prev
+        .filter((it) => it.sheetIndex === sheetIndex)
+        .sort((a, b) => b.zIndex - a.zIndex)[0];
+      if (!firstOnSheet) return prev;
+      return prev.map((it) => (it.id === firstOnSheet.id ? fitItemToSheet(it) : it));
+    });
+  }, []);
+
+  const handleExportPdf = useCallback(async () => {
+    if (!preparedDoc || layoutItems.length === 0) return;
+    setIsExportingPdf(true);
+    setStatusMessage(null);
+    try {
+      const pdfBlob = await exportPlacedItemsToPdfBlob(
+        preparedDoc.pages,
+        layoutItems,
+        printOptions
+      );
+      const url = URL.createObjectURL(pdfBlob);
+      const link = document.createElement('a');
+      const baseName = preparedDoc.fileName.replace(/\.[^.]+$/, '');
+      link.href = url;
+      link.download = `${baseName}_layout.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setStatusMessage({
+        type: 'success',
+        text: 'Exported exact sheet layout as PDF.',
+      });
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: extractErrorMessage(err, 'Unable to export PDF layout.'),
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  }, [layoutItems, preparedDoc, printOptions]);
+
   const handlePrintNow = useCallback(async () => {
     if (!preparedDoc) return;
 
-    let selectedCount = preparedDoc.pageCount;
-    if (printOptions.pageRangeMode === 'custom') {
+    if (!hasManualLayout && printOptions.pageRangeMode === 'custom') {
       const parsed = parsePageRange(printOptions.pageRangeInput, preparedDoc.pageCount);
       if (parsed.error) {
         setStatusMessage({
@@ -296,18 +664,24 @@ export default function App() {
         });
         return;
       }
-      selectedCount = parsed.pages.length;
     }
 
-    const perSheet = getNUpGrid(printOptions.nUp, printOptions.orientation).perSheet;
-    const totalSheets = Math.max(1, Math.ceil(selectedCount / perSheet));
+    if (hasManualLayout && layoutItems.length === 0) {
+      setStatusMessage({
+        type: 'error',
+        text: 'No items placed on the sheet. Click Reset to N-up Grid to restore pages.',
+      });
+      return;
+    }
+
+    const sheetCount = Math.max(1, getLayoutSheetIndices(layoutItems).length);
 
     setIsPrinting(true);
     setStatusMessage(null);
     setPrintProgress({
       percent: 5,
       currentPage: 1,
-      totalPages: totalSheets,
+      totalPages: sheetCount,
     });
 
     try {
@@ -316,11 +690,18 @@ export default function App() {
         printOptions,
         usbStatus,
         webUsbDevice,
-        (prog) => setPrintProgress(prog)
+        (prog) => setPrintProgress(prog),
+        layoutItems,
+        hasManualLayout
       );
-      const unit = printOptions.nUp === '1-up'
-        ? res.pagesPrinted === 1 ? 'page' : 'pages'
-        : res.pagesPrinted === 1 ? 'sheet' : 'sheets';
+      const unit =
+        printOptions.nUp === '1-up' && !hasManualLayout
+          ? res.pagesPrinted === 1
+            ? 'page'
+            : 'pages'
+          : res.pagesPrinted === 1
+          ? 'sheet'
+          : 'sheets';
       setStatusMessage({
         type: 'success',
         text: `Sent ${res.pagesPrinted} ${unit} to printer.`,
@@ -333,7 +714,7 @@ export default function App() {
     } finally {
       setIsPrinting(false);
     }
-  }, [preparedDoc, printOptions, usbStatus, webUsbDevice]);
+  }, [hasManualLayout, layoutItems, preparedDoc, printOptions, usbStatus, webUsbDevice]);
 
   const handleStartScan = useCallback(async () => {
     setIsScanning(true);
@@ -445,56 +826,140 @@ export default function App() {
     }
   }, []);
 
+  // Build exact CSS @media print sheets matching canvas coordinates
+  const printSheetIndices = useMemo(
+    () => getLayoutSheetIndices(layoutItems),
+    [layoutItems]
+  );
+  const printSheetMm = useMemo(
+    () => getSheetDimensionsMm(printOptions.paperSize, printOptions.orientation),
+    [printOptions.paperSize, printOptions.orientation]
+  );
+  const cssToneFilter = useMemo(() => {
+    const parts: string[] = [];
+    if (printOptions.grayscale) parts.push('grayscale(1)');
+    const brightnessVal = Math.max(0.2, printOptions.brightness / 100 - printOptions.darkness / 220);
+    const contrastVal = Math.max(0.2, printOptions.contrast / 100 + Math.max(0, printOptions.darkness) / 180);
+    if (Math.abs(brightnessVal - 1) > 0.01) parts.push(`brightness(${brightnessVal.toFixed(3)})`);
+    if (Math.abs(contrastVal - 1) > 0.01) parts.push(`contrast(${contrastVal.toFixed(3)})`);
+    return parts.length > 0 ? parts.join(' ') : undefined;
+  }, [printOptions.brightness, printOptions.contrast, printOptions.darkness, printOptions.grayscale]);
+
   return (
-    <PrintWorkspace
-      activeTab={activeTab}
-      onTabChange={setActiveTab}
-      usbStatus={usbStatus}
-      theme={theme}
-      onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-      isTauri={tauriMode}
-      onWebUsbPair={handleWebUsbPair}
-      onToggleSimulatedCable={() =>
-        setUsbStatus((prev) => ({ connected: !prev.connected }))
-      }
-      options={printOptions}
-      onOptionsChange={handlePrintOptionsChange}
-      preparedDoc={preparedDoc}
-      parseProgress={parseProgress}
-      isPrinting={isPrinting}
-      printProgress={printProgress}
-      statusMessage={statusMessage}
-      onFileSelected={handleFileSelected}
-      onLoadSamplePdf={handleLoadSamplePdf}
-      onClearDocument={() => {
-        setSelectedFile(null);
-        setPreparedDoc(null);
-        setPrintProgress(null);
-        setStatusMessage(null);
-        setPrintOptions((prev) => ({
-          ...prev,
-          pageRangeMode: 'all',
-          pageRangeInput: '',
-        }));
-      }}
-      onPrintNow={handlePrintNow}
-      scanOptions={scanOptions}
-      onScanOptionsChange={setScanOptions}
-      isScanning={isScanning}
-      scanProgress={scanProgress}
-      scanMessage={scanMessage}
-      workspaceScans={workspaceScans}
-      activeScanId={activeScanId}
-      onSelectScan={setActiveScanId}
-      onStartScan={handleStartScan}
-      onDownloadScan={handleDownloadScan}
-      onDeleteScan={handleDeleteScan}
-      onPrintScan={handlePrintScan}
-      updateInfo={updateInfo}
-      isCheckingUpdate={isCheckingUpdate}
-      isInstallingUpdate={isInstallingUpdate}
-      onCheckUpdates={handleCheckUpdates}
-      onInstallUpdate={handleInstallUpdate}
-    />
+    <>
+      <div className="app-shell">
+        <PrintWorkspace
+          activeTab={activeTab}
+          onTabChange={setActiveTab}
+          usbStatus={usbStatus}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          isTauri={tauriMode}
+          onWebUsbPair={handleWebUsbPair}
+          onToggleSimulatedCable={() =>
+            setUsbStatus((prev) => ({ connected: !prev.connected }))
+          }
+          options={printOptions}
+          onOptionsChange={handlePrintOptionsChange}
+          onApplyNUpPreset={handleApplyNUpPreset}
+          preparedDoc={preparedDoc}
+          layoutItems={layoutItems}
+          hasManualLayout={hasManualLayout}
+          onUpdateLayoutItem={handleUpdateLayoutItem}
+          onDeleteLayoutItem={handleDeleteLayoutItem}
+          onReorderLayoutItem={handleReorderLayoutItem}
+          onResetToNUp={handleResetToNUp}
+          onFitSheetToPage={handleFitSheetToPage}
+          parseProgress={parseProgress}
+          isPrinting={isPrinting}
+          isExportingPdf={isExportingPdf}
+          printProgress={printProgress}
+          statusMessage={statusMessage}
+          onFilesSelected={handleFilesSelected}
+          onAddImages={handleAddImagesToCanvas}
+          onLoadSamplePdf={handleLoadSamplePdf}
+          onClearDocument={() => {
+            setSelectedFile(null);
+            setSelectedMultiImages(null);
+            setPreparedDoc(null);
+            setLayoutItems([]);
+            setHasManualLayout(false);
+            setPrintProgress(null);
+            setStatusMessage(null);
+            setPrintOptions((prev) => ({
+              ...prev,
+              pageRangeMode: 'all',
+              pageRangeInput: '',
+            }));
+          }}
+          onPrintNow={handlePrintNow}
+          onExportPdf={handleExportPdf}
+          scanOptions={scanOptions}
+          onScanOptionsChange={setScanOptions}
+          isScanning={isScanning}
+          scanProgress={scanProgress}
+          scanMessage={scanMessage}
+          workspaceScans={workspaceScans}
+          activeScanId={activeScanId}
+          onSelectScan={setActiveScanId}
+          onStartScan={handleStartScan}
+          onDownloadScan={handleDownloadScan}
+          onDeleteScan={handleDeleteScan}
+          onPrintScan={handlePrintScan}
+          updateInfo={updateInfo}
+          isCheckingUpdate={isCheckingUpdate}
+          isInstallingUpdate={isInstallingUpdate}
+          onCheckUpdates={handleCheckUpdates}
+          onInstallUpdate={handleInstallUpdate}
+        />
+      </div>
+
+      {/* Exact Browser / WebView Print CSS Output Matching Canvas Coordinates */}
+      {preparedDoc && printSheetIndices.length > 0 && (
+        <div className="print-sheets-root" aria-hidden="true">
+          {printSheetIndices.map((sheetIdx) => {
+            const sheetItems = layoutItems
+              .filter((it) => it.sheetIndex === sheetIdx)
+              .sort((a, b) => a.zIndex - b.zIndex);
+            return (
+              <div
+                key={sheetIdx}
+                className="print-sheet-page"
+                style={{
+                  width: `${printSheetMm.width}mm`,
+                  height: `${printSheetMm.height}mm`,
+                }}
+              >
+                {sheetItems.map((item) => {
+                  const page = preparedDoc.pages.find(
+                    (p) => p.pageNumber === item.pageNumber
+                  );
+                  if (!page) return null;
+                  return (
+                    <img
+                      key={item.id}
+                      src={page.highResDataUrl}
+                      alt=""
+                      style={{
+                        position: 'absolute',
+                        left: `${item.x * 100}%`,
+                        top: `${item.y * 100}%`,
+                        width: `${item.width * 100}%`,
+                        height: `${item.height * 100}%`,
+                        transform: `rotate(${item.rotation}deg)`,
+                        transformOrigin: 'center center',
+                        zIndex: item.zIndex,
+                        objectFit: 'fill',
+                        filter: cssToneFilter,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
   );
 }

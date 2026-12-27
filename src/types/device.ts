@@ -20,10 +20,32 @@ export interface PrintJobOptions {
   nUp: NUpLayout;
 }
 
+export interface PlacedSheetItem {
+  id: string;
+  sheetIndex: number; // 0-based output sheet index
+  pageNumber: number; // 1-based page number from PreparedPrintDocument
+  x: number; // normalized 0..1 top-left X relative to sheet width
+  y: number; // normalized 0..1 top-left Y relative to sheet height
+  width: number; // normalized 0..1 width relative to sheet width
+  height: number; // normalized 0..1 height relative to sheet height
+  rotation: number; // degrees (-180..180)
+  zIndex: number; // stacking order for overlapping items
+  normAspect: number; // normalized width / height ratio (preserves true mm aspect ratio)
+  lockAspect: boolean; // true = corner drag preserves proportions
+}
+
+export interface SnapGuide {
+  axis: 'x' | 'y';
+  position: number; // normalized 0..1 along sheet width (x) or height (y)
+  kind: 'center' | 'margin' | 'edge' | 'item';
+}
+
 export interface RenderedPagePreview {
   pageNumber: number;
   width: number;
   height: number;
+  sourceWidth?: number;
+  sourceHeight?: number;
   thumbnailDataUrl: string;
   highResDataUrl: string;
 }
