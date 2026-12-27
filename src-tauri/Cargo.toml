@@ -1,6 +1,6 @@
 [package]
 name = "m1005-direct-usb"
-version = "1.0.0"
+version = "undefined"
 description = "Direct USB print and scan utility for HP LaserJet M1005 on macOS"
 authors = ["M1005 Direct"]
 edition = "2021"
