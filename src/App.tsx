@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PrintWorkspace } from './components/PrintWorkspace';
 import {
+  applyUniformScaleRatio,
+  buildDuplexSheetOrder,
   buildNUpPlacedItems,
+  clampCropRegion,
   fitItemToSheet,
   getLayoutSheetIndices,
   getSheetDimensionsMm,
@@ -13,6 +16,7 @@ import {
   createSampleDocumentPdf,
   dataUrlToPngFile,
   exportPlacedItemsToPdfBlob,
+  hasItemCustomTransforms,
   isAnyImageFile,
   isSupportedUploadFile,
   parsePageRange,
@@ -57,7 +61,7 @@ export default function App() {
   const tauriMode = isTauriRuntime();
 
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  const [activeTab, setActiveTab] = useState<'print' | 'scan'>('print');
+  const [activeTab, setActiveTab] = useState<'print' | 'scan' | 'cover'>('print');
   const [usbStatus, setUsbStatus] = useState<UsbDeviceStatus>({ connected: false });
   const [webUsbDevice, setWebUsbDevice] = useState<WebUsbDevice | null>(null);
 
@@ -73,8 +77,15 @@ export default function App() {
     contrast: 100,
     brightness: 100,
     scalePercent: 100,
+    scaleMode: 'auto',
     orientation: 'portrait',
     nUp: '1-up',
+    printQualityMode: 'smooth',
+    ditherThreshold: 136,
+    duplexMode: 'off',
+    duplexFlipEdge: 'long',
+    duplexRotateEven180: false,
+    showRuler: false,
   });
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [selectedMultiImages, setSelectedMultiImages] = useState<File[] | null>(null);
@@ -494,10 +505,23 @@ export default function App() {
     }
   }, []);
 
-  const handlePrintOptionsChange = useCallback((next: PrintJobOptions) => {
-    setPrintOptions(next);
-    setStatusMessage((prev) => (prev?.type === 'error' ? null : prev));
-  }, []);
+  const handlePrintOptionsChange = useCallback(
+    (next: PrintJobOptions) => {
+      const prevScale = printOptions.scalePercent;
+      const scaleChanged = next.scalePercent !== prevScale;
+      setPrintOptions(next);
+      setStatusMessage((prev) => (prev?.type === 'error' ? null : prev));
+
+      // Never leave Page Scale as a dead-end in manual layout mode:
+      // when the user adjusts Page Scale while items are manually arranged,
+      // apply the ratio uniformly around each item's center (preserving exact physicalSizeMode items).
+      if (scaleChanged && hasManualLayout && prevScale > 0) {
+        const ratio = next.scalePercent / prevScale;
+        setLayoutItems((prev) => applyUniformScaleRatio(prev, ratio));
+      }
+    },
+    [hasManualLayout, printOptions.scalePercent]
+  );
 
   const handleApplyNUpPreset = useCallback(
     (nUp: NUpLayout) => {
@@ -598,19 +622,23 @@ export default function App() {
     []
   );
 
-  const handleFitSheetToPage = useCallback((targetId: string | null, sheetIndex: number) => {
-    setHasManualLayout(true);
-    setLayoutItems((prev) => {
-      if (targetId) {
-        return prev.map((it) => (it.id === targetId ? fitItemToSheet(it) : it));
-      }
-      const firstOnSheet = prev
-        .filter((it) => it.sheetIndex === sheetIndex)
-        .sort((a, b) => b.zIndex - a.zIndex)[0];
-      if (!firstOnSheet) return prev;
-      return prev.map((it) => (it.id === firstOnSheet.id ? fitItemToSheet(it) : it));
-    });
-  }, []);
+  const handleFitSheetToPage = useCallback(
+    (targetId: string | null, sheetIndex: number) => {
+      const sheetMm = getSheetDimensionsMm(printOptions.paperSize, printOptions.orientation);
+      setHasManualLayout(true);
+      setLayoutItems((prev) => {
+        if (targetId) {
+          return prev.map((it) => (it.id === targetId ? fitItemToSheet(it, sheetMm) : it));
+        }
+        const firstOnSheet = prev
+          .filter((it) => it.sheetIndex === sheetIndex)
+          .sort((a, b) => b.zIndex - a.zIndex)[0];
+        if (!firstOnSheet) return prev;
+        return prev.map((it) => (it.id === firstOnSheet.id ? fitItemToSheet(it, sheetMm) : it));
+      });
+    },
+    [printOptions.orientation, printOptions.paperSize]
+  );
 
   const handleExportPdf = useCallback(async () => {
     if (!preparedDoc || layoutItems.length === 0) return;
@@ -674,14 +702,34 @@ export default function App() {
       return;
     }
 
-    const sheetCount = Math.max(1, getLayoutSheetIndices(layoutItems).length);
+    const allIndices = getLayoutSheetIndices(layoutItems);
+    const duplexPlan = buildDuplexSheetOrder(
+      allIndices,
+      printOptions.duplexMode,
+      printOptions.duplexFlipEdge,
+      printOptions.duplexRotateEven180
+    );
+    const sheetCount = duplexPlan.length;
+
+    if (printOptions.duplexMode !== 'off' && sheetCount === 0) {
+      setStatusMessage({
+        type: 'error',
+        text:
+          printOptions.duplexMode === 'even'
+            ? 'No even (back) sheets exist for a 1-sheet document. Switch Duplex to Off or Odd (Front).'
+            : 'No odd (front) sheets available to print.',
+      });
+      return;
+    }
+
+    const useCustom = hasManualLayout || hasItemCustomTransforms(layoutItems);
 
     setIsPrinting(true);
     setStatusMessage(null);
     setPrintProgress({
       percent: 5,
       currentPage: 1,
-      totalPages: sheetCount,
+      totalPages: Math.max(1, sheetCount),
     });
 
     try {
@@ -692,19 +740,25 @@ export default function App() {
         webUsbDevice,
         (prog) => setPrintProgress(prog),
         layoutItems,
-        hasManualLayout
+        useCustom
       );
       const unit =
-        printOptions.nUp === '1-up' && !hasManualLayout
+        printOptions.nUp === '1-up' && !useCustom && printOptions.duplexMode === 'off'
           ? res.pagesPrinted === 1
             ? 'page'
             : 'pages'
           : res.pagesPrinted === 1
           ? 'sheet'
           : 'sheets';
+      const duplexNote =
+        printOptions.duplexMode === 'odd'
+          ? ' (Odd / Front side)'
+          : printOptions.duplexMode === 'even'
+          ? ' (Even / Back side)'
+          : '';
       setStatusMessage({
         type: 'success',
-        text: `Sent ${res.pagesPrinted} ${unit} to printer.`,
+        text: `Sent ${res.pagesPrinted} ${unit}${duplexNote} to printer.`,
       });
     } catch (err) {
       setStatusMessage({
@@ -826,10 +880,25 @@ export default function App() {
     }
   }, []);
 
-  // Build exact CSS @media print sheets matching canvas coordinates
+  // Build exact CSS @media print sheets matching canvas coordinates, crop/masks & duplex order
   const printSheetIndices = useMemo(
     () => getLayoutSheetIndices(layoutItems),
     [layoutItems]
+  );
+  const printDuplexPlan = useMemo(
+    () =>
+      buildDuplexSheetOrder(
+        printSheetIndices,
+        printOptions.duplexMode,
+        printOptions.duplexFlipEdge,
+        printOptions.duplexRotateEven180
+      ),
+    [
+      printSheetIndices,
+      printOptions.duplexMode,
+      printOptions.duplexFlipEdge,
+      printOptions.duplexRotateEven180,
+    ]
   );
   const printSheetMm = useMemo(
     () => getSheetDimensionsMm(printOptions.paperSize, printOptions.orientation),
@@ -914,20 +983,21 @@ export default function App() {
         />
       </div>
 
-      {/* Exact Browser / WebView Print CSS Output Matching Canvas Coordinates */}
-      {preparedDoc && printSheetIndices.length > 0 && (
+      {/* Exact Browser / WebView Print CSS Output Matching Canvas Coordinates, Crop/Masks & Duplex */}
+      {preparedDoc && printDuplexPlan.length > 0 && (
         <div className="print-sheets-root" aria-hidden="true">
-          {printSheetIndices.map((sheetIdx) => {
+          {printDuplexPlan.map((plan) => {
             const sheetItems = layoutItems
-              .filter((it) => it.sheetIndex === sheetIdx)
+              .filter((it) => it.sheetIndex === plan.sheetIndex)
               .sort((a, b) => a.zIndex - b.zIndex);
             return (
               <div
-                key={sheetIdx}
+                key={`${plan.sheetIndex}-${plan.sheetNumber}`}
                 className="print-sheet-page"
                 style={{
                   width: `${printSheetMm.width}mm`,
                   height: `${printSheetMm.height}mm`,
+                  transform: plan.rotate180 ? 'rotate(180deg)' : undefined,
                 }}
               >
                 {sheetItems.map((item) => {
@@ -935,11 +1005,12 @@ export default function App() {
                     (p) => p.pageNumber === item.pageNumber
                   );
                   if (!page) return null;
+                  const crop = clampCropRegion(item.crop);
+                  const visW = Math.max(0.04, 1 - crop.left - crop.right);
+                  const visH = Math.max(0.04, 1 - crop.top - crop.bottom);
                   return (
-                    <img
+                    <div
                       key={item.id}
-                      src={page.highResDataUrl}
-                      alt=""
                       style={{
                         position: 'absolute',
                         left: `${item.x * 100}%`,
@@ -949,10 +1020,44 @@ export default function App() {
                         transform: `rotate(${item.rotation}deg)`,
                         transformOrigin: 'center center',
                         zIndex: item.zIndex,
-                        objectFit: 'fill',
-                        filter: cssToneFilter,
+                        overflow: 'hidden',
                       }}
-                    />
+                    >
+                      <div
+                        style={{
+                          position: 'relative',
+                          width: `${(1 / visW) * 100}%`,
+                          height: `${(1 / visH) * 100}%`,
+                          left: `${-(crop.left / visW) * 100}%`,
+                          top: `${-(crop.top / visH) * 100}%`,
+                        }}
+                      >
+                        <img
+                          src={page.highResDataUrl}
+                          alt=""
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            display: 'block',
+                            objectFit: 'fill',
+                            filter: cssToneFilter,
+                          }}
+                        />
+                        {item.masks?.map((m) => (
+                          <div
+                            key={m.id}
+                            style={{
+                              position: 'absolute',
+                              left: `${m.x * 100}%`,
+                              top: `${m.y * 100}%`,
+                              width: `${m.width * 100}%`,
+                              height: `${m.height * 100}%`,
+                              backgroundColor: '#ffffff',
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
                   );
                 })}
               </div>

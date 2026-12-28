@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Crop,
   Grid3x3,
   Lock,
   Maximize2,
@@ -16,8 +18,12 @@ import {
   computeSnapMove,
   fitItemToSheet,
   formatMm,
+  getItemBleedWarning,
   getSheetDimensionsMm,
+  hasActiveCrop,
+  hasActiveMasks,
   normalizeDegrees,
+  rotateItemBy90,
   snapRotationAngle,
 } from '../lib/layoutEngine';
 import { renderTonedPageUrl } from '../lib/pclProcessor';
@@ -92,6 +98,7 @@ interface FreeformSheetCanvasProps {
   onDeleteItem: (id: string) => void;
   onReorderItem: (id: string, direction: 'forward' | 'backward') => void;
   onResetToNUp: () => void;
+  onOpenCropModal: (itemId: string) => void;
   options: PrintJobOptions;
   zoom: number | 'fit';
   showMargins: boolean;
@@ -109,6 +116,7 @@ export function FreeformSheetCanvas({
   onDeleteItem,
   onReorderItem,
   onResetToNUp,
+  onOpenCropModal,
   options,
   zoom,
   showMargins,
@@ -118,7 +126,7 @@ export function FreeformSheetCanvas({
   const sheetRef = useRef<HTMLDivElement>(null);
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
   const [guides, setGuides] = useState<SnapGuide[]>([]);
-  const [tonedUrls, setTonedUrls] = useState<Record<number, string>>({});
+  const [itemUrls, setItemUrls] = useState<Record<string, string>>({});
 
   const sheetMm = useMemo(
     () => getSheetDimensionsMm(options.paperSize, options.orientation),
@@ -138,59 +146,90 @@ export function FreeformSheetCanvas({
     [sheetItems, selectedItemId]
   );
 
-  // Cache pixel-exact Xerox toned textures per unique pageNumber on the current document
+  const selectedBleed = useMemo(
+    () => (selectedItem ? getItemBleedWarning(selectedItem, sheetMm) : null),
+    [selectedItem, sheetMm]
+  );
+
+  // Build stable signature key so dragging/moving does NOT re-encode toned/cropped textures!
+  const itemVisualKey = useMemo(
+    () =>
+      sheetItems
+        .map((it) =>
+          [
+            it.id,
+            it.pageNumber,
+            it.crop ? `${it.crop.top.toFixed(4)},${it.crop.bottom.toFixed(4)},${it.crop.left.toFixed(4)},${it.crop.right.toFixed(4)}` : 'nocrop',
+            it.masks ? it.masks.map((m) => `${m.x.toFixed(3)},${m.y.toFixed(3)},${m.width.toFixed(3)},${m.height.toFixed(3)}`).join(';') : 'nomask',
+          ].join('|')
+        )
+        .join('||'),
+    [sheetItems]
+  );
+
+  // Cache pixel-exact Xerox toned + cropped + masked textures per item on the active sheet
   useEffect(() => {
-    const uniquePages = Array.from(new Set(sheetItems.map((it) => it.pageNumber)))
-      .map((num) => pages.find((p) => p.pageNumber === num))
-      .filter((p): p is RenderedPagePreview => Boolean(p));
+    if (sheetItems.length === 0) return;
 
-    if (uniquePages.length === 0) return;
-
-    const needsTone =
+    const needsProcessing =
       options.darkness !== 0 ||
       options.contrast !== 100 ||
       options.brightness !== 100 ||
-      options.grayscale;
+      options.grayscale ||
+      options.printQualityMode === 'threshold' ||
+      options.printQualityMode === 'ordered' ||
+      sheetItems.some((it) => hasActiveCrop(it.crop) || hasActiveMasks(it));
 
-    if (!needsTone) {
-      const direct: Record<number, string> = {};
-      for (const p of uniquePages) {
-        direct[p.pageNumber] = p.highResDataUrl;
+    if (!needsProcessing) {
+      const direct: Record<string, string> = {};
+      for (const it of sheetItems) {
+        const page = pages.find((p) => p.pageNumber === it.pageNumber);
+        if (page) direct[it.id] = page.highResDataUrl;
       }
-      setTonedUrls(direct);
+      setItemUrls(direct);
       return;
     }
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
       Promise.all(
-        uniquePages.map(async (p) => ({
-          pageNumber: p.pageNumber,
-          url: await renderTonedPageUrl(p.highResDataUrl, options),
-        }))
+        sheetItems.map(async (it) => {
+          const page = pages.find((p) => p.pageNumber === it.pageNumber);
+          if (!page) return { id: it.id, url: '' };
+          const url = await renderTonedPageUrl(
+            page.highResDataUrl,
+            options,
+            it.crop,
+            it.masks
+          );
+          return { id: it.id, url };
+        })
       )
         .then((entries) => {
           if (cancelled) return;
-          const next: Record<number, string> = {};
+          const next: Record<string, string> = {};
           for (const e of entries) {
-            next[e.pageNumber] = e.url;
+            if (e.url) next[e.id] = e.url;
           }
-          setTonedUrls(next);
+          setItemUrls(next);
         })
         .catch(() => {});
-    }, 30);
+    }, 35);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     pages,
-    sheetItems,
+    itemVisualKey,
     options.darkness,
     options.contrast,
     options.brightness,
     options.grayscale,
+    options.printQualityMode,
+    options.ditherThreshold,
   ]);
 
   // Pointer drag / resize / rotate lifecycle
@@ -225,7 +264,6 @@ export function FreeformSheetCanvas({
           setGuides([]);
         }
 
-        // Keep at least 10% of the item reachable inside the sheet bounds
         nextX = Math.max(-interaction.startItem.width * 0.85, Math.min(1 - interaction.startItem.width * 0.15, nextX));
         nextY = Math.max(-interaction.startItem.height * 0.85, Math.min(1 - interaction.startItem.height * 0.15, nextY));
 
@@ -271,7 +309,6 @@ export function FreeformSheetCanvas({
         let nextW = hx !== 0 ? startW + hx * localDx : startW;
         let nextH = hy !== 0 ? startH + hy * localDy : startH;
         const isCorner = hx !== 0 && hy !== 0;
-        // Corner handles respect lockAspect (Shift temporarily toggles); edge handles resize freely
         const lockCorner = isCorner && (e.shiftKey ? !startItem.lockAspect : startItem.lockAspect);
 
         if (lockCorner) {
@@ -298,7 +335,6 @@ export function FreeformSheetCanvas({
           nextH = Math.max(MIN_PX, nextH);
         }
 
-        // Optional snap on non-rotated items when Snap is enabled
         const nextGuides: SnapGuide[] = [];
         if (snapEnabled && !e.altKey && Math.abs(startItem.rotation) < 0.1) {
           const threshX = 6;
@@ -454,7 +490,7 @@ export function FreeformSheetCanvas({
         e.preventDefault();
         onUpdateItem(
           selectedItem.id,
-          { ...selectedItem, rotation: normalizeDegrees(selectedItem.rotation + 90) },
+          rotateItemBy90(selectedItem, 90, sheetMm),
           true
         );
       }
@@ -462,7 +498,7 @@ export function FreeformSheetCanvas({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onDeleteItem, onSelectItem, onUpdateItem, selectedItem, sheetMm.height, sheetMm.width]);
+  }, [onDeleteItem, onSelectItem, onUpdateItem, selectedItem, sheetMm]);
 
   const startMove = useCallback(
     (e: React.PointerEvent, item: PlacedSheetItem) => {
@@ -551,7 +587,7 @@ export function FreeformSheetCanvas({
     zoom === 'fit'
       ? {
           aspectRatio: `${sheetMm.width} / ${sheetMm.height}`,
-          height: hasMultipleSheets ? 'calc(100vh - 18.5rem)' : 'calc(100vh - 11.5rem)',
+          height: hasMultipleSheets ? 'calc(100vh - 20.5rem)' : 'calc(100vh - 14.2rem)',
           maxHeight: '100%',
           maxWidth: '100%',
         }
@@ -563,31 +599,76 @@ export function FreeformSheetCanvas({
   const gridPctX = (10 / sheetMm.width) * 100;
   const gridPctY = (10 / sheetMm.height) * 100;
 
+  // Build calibrated 1:1 physical ruler ticks (every 5 mm; major cm labels)
+  const topTicks = useMemo(() => {
+    const count = Math.floor(sheetMm.width / 5);
+    return Array.from({ length: count + 1 }, (_, i) => i * 5);
+  }, [sheetMm.width]);
+  const leftTicks = useMemo(() => {
+    const count = Math.floor(sheetMm.height / 5);
+    return Array.from({ length: count + 1 }, (_, i) => i * 5);
+  }, [sheetMm.height]);
+
   return (
     <div className="flex-1 flex flex-col min-h-0">
       {/* Contextual Selected Item Bar */}
-      <div className="px-6 py-2 border-b border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-[#171719] flex flex-wrap items-center justify-between gap-3 shrink-0 min-h-[42px]">
+      <div className="px-6 py-2 border-b border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-[#171719] flex flex-wrap items-center justify-between gap-2.5 shrink-0 min-h-[42px]">
         {selectedItem ? (
           <>
-            <div className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 tabular-nums whitespace-nowrap min-w-0">
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 tabular-nums min-w-0">
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
                 Page {selectedItem.pageNumber}
               </span>
               <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
-              <span>
-                X {formatMm(selectedItem.x, sheetMm.width)} · Y{' '}
-                {formatMm(selectedItem.y, sheetMm.height)} mm
-              </span>
-              <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
-              <span>
+              <span className="whitespace-nowrap">
                 {formatMm(selectedItem.width, sheetMm.width)} ×{' '}
                 {formatMm(selectedItem.height, sheetMm.height)} mm
               </span>
               <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
-              <span>{Math.round(selectedItem.rotation)}°</span>
+              <span className="whitespace-nowrap">
+                X {formatMm(selectedItem.x, sheetMm.width)} · Y{' '}
+                {formatMm(selectedItem.y, sheetMm.height)}
+              </span>
+              <span aria-hidden="true" className="text-zinc-300 dark:text-zinc-700">·</span>
+              <span className="whitespace-nowrap">{Math.round(selectedItem.rotation)}°</span>
+              {selectedItem.physicalSizeMode && (
+                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                  Exact Size
+                </span>
+              )}
+              {(hasActiveCrop(selectedItem.crop) || hasActiveMasks(selectedItem)) && (
+                <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                  {hasActiveCrop(selectedItem.crop) ? 'Cropped' : ''}
+                  {hasActiveCrop(selectedItem.crop) && hasActiveMasks(selectedItem) ? ' · ' : ''}
+                  {hasActiveMasks(selectedItem) ? `${selectedItem.masks!.length} Masked` : ''}
+                </span>
+              )}
+              {selectedBleed?.message && (
+                <span
+                  title={selectedBleed.message}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded whitespace-nowrap ${
+                    selectedBleed.exceedsSheet
+                      ? 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300'
+                      : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                  <span>{selectedBleed.exceedsSheet ? 'Clipped' : 'Margin warning'}</span>
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+              <button
+                type="button"
+                onClick={() => onOpenCropModal(selectedItem.id)}
+                title="Precision crop edges or whiteout/erase rectangular regions"
+                className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Crop className="w-3 h-3" aria-hidden="true" />
+                <span>Crop / Mask</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() =>
@@ -598,7 +679,11 @@ export function FreeformSheetCanvas({
                   )
                 }
                 aria-pressed={selectedItem.lockAspect}
-                title="Lock aspect ratio when dragging corner handles (hold Shift to temporarily toggle)"
+                title={
+                  selectedItem.lockAspect
+                    ? 'Aspect Ratio Locked — dragging corners scales width & height proportionally (hold Shift to temporarily unlock)'
+                    : 'Aspect Ratio Unlocked — dragging corners resizes width & height independently (hold Shift to temporarily lock)'
+                }
                 className={`flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
                   selectedItem.lockAspect
                     ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/35 text-blue-700 dark:text-blue-300'
@@ -610,7 +695,7 @@ export function FreeformSheetCanvas({
                 ) : (
                   <Unlock className="w-3 h-3" aria-hidden="true" />
                 )}
-                <span>Ratio</span>
+                <span>{selectedItem.lockAspect ? 'Ratio Locked' : 'Free Resize'}</span>
               </button>
 
               <button
@@ -618,14 +703,11 @@ export function FreeformSheetCanvas({
                 onClick={() =>
                   onUpdateItem(
                     selectedItem.id,
-                    {
-                      ...selectedItem,
-                      rotation: normalizeDegrees(selectedItem.rotation - 90),
-                    },
+                    rotateItemBy90(selectedItem, -90, sheetMm),
                     true
                   )
                 }
-                title="Rotate 90° counter-clockwise"
+                title="Rotate 90° counter-clockwise (preserves dimensions and aspect ratio)"
                 aria-label="Rotate left 90 degrees"
                 className="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
               >
@@ -637,14 +719,11 @@ export function FreeformSheetCanvas({
                 onClick={() =>
                   onUpdateItem(
                     selectedItem.id,
-                    {
-                      ...selectedItem,
-                      rotation: normalizeDegrees(selectedItem.rotation + 90),
-                    },
+                    rotateItemBy90(selectedItem, 90, sheetMm),
                     true
                   )
                 }
-                title="Rotate 90° clockwise (R)"
+                title="Rotate 90° clockwise (R) — preserves dimensions and aspect ratio"
                 aria-label="Rotate right 90 degrees"
                 className="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
               >
@@ -677,9 +756,13 @@ export function FreeformSheetCanvas({
               <button
                 type="button"
                 onClick={() =>
-                  onUpdateItem(selectedItem.id, fitItemToSheet(selectedItem), true)
+                  onUpdateItem(
+                    selectedItem.id,
+                    fitItemToSheet(selectedItem, sheetMm),
+                    true
+                  )
                 }
-                title="Fit selected item to printable page area"
+                title="Fit selected item to printable area while preserving rotation, crop, and aspect ratio"
                 className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <Maximize2 className="w-3 h-3" aria-hidden="true" />
@@ -701,7 +784,7 @@ export function FreeformSheetCanvas({
           <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
             <Grid3x3 className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
             <span>
-              Click any page or image on the sheet to drag, resize from 8 handles, rotate, or layer freely.
+              Select any page or image to drag, resize (8 handles), rotate, crop, mask, or set exact mm/cm dimensions.
             </span>
           </div>
         )}
@@ -720,8 +803,84 @@ export function FreeformSheetCanvas({
           onPointerDown={(e) => {
             if (e.target === e.currentTarget) onSelectItem(null);
           }}
-          className="relative bg-white border border-zinc-300/90 dark:border-zinc-700 shadow-[0_6px_28px_rgba(0,0,0,0.10)] select-none shrink-0 my-auto"
+          className={`relative bg-white border border-zinc-300/90 dark:border-zinc-700 shadow-[0_6px_28px_rgba(0,0,0,0.10)] select-none shrink-0 my-auto ${
+            options.showRuler ? 'mt-7 ml-7' : ''
+          }`}
         >
+          {/* 1:1 Actual-Size Calibrated Ruler Overlay (mm / cm) */}
+          {options.showRuler && (
+            <>
+              {/* Top Horizontal Ruler */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -top-5 inset-x-0 h-5 bg-zinc-100/95 dark:bg-zinc-900/95 border border-b-0 border-zinc-300 dark:border-zinc-700 overflow-hidden z-[900]"
+              >
+                {topTicks.map((mm) => {
+                  const pct = (mm / sheetMm.width) * 100;
+                  const isCm = mm % 10 === 0;
+                  const isMajor = mm % 50 === 0;
+                  return (
+                    <div
+                      key={mm}
+                      style={{ left: `${pct}%` }}
+                      className="absolute bottom-0 flex flex-col items-start"
+                    >
+                      {isCm && mm > 0 && mm < sheetMm.width - 6 && (
+                        <span className="text-[8px] leading-none text-zinc-500 dark:text-zinc-400 tabular-nums -translate-x-1/2 mb-0.5">
+                          {isMajor ? `${mm / 10}cm` : mm / 10}
+                        </span>
+                      )}
+                      <div
+                        className={`w-px ${
+                          isCm
+                            ? 'h-2.5 bg-zinc-500 dark:bg-zinc-400'
+                            : 'h-1.5 bg-zinc-300 dark:bg-zinc-600'
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Left Vertical Ruler */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -left-5 inset-y-0 w-5 bg-zinc-100/95 dark:bg-zinc-900/95 border border-r-0 border-zinc-300 dark:border-zinc-700 overflow-hidden z-[900]"
+              >
+                {leftTicks.map((mm) => {
+                  const pct = (mm / sheetMm.height) * 100;
+                  const isCm = mm % 10 === 0;
+                  return (
+                    <div
+                      key={mm}
+                      style={{ top: `${pct}%` }}
+                      className="absolute right-0 flex items-center"
+                    >
+                      {isCm && mm > 0 && mm < sheetMm.height - 6 && (
+                        <span className="text-[7px] leading-none text-zinc-500 dark:text-zinc-400 tabular-nums mr-0.5 -translate-y-1/2">
+                          {mm / 10}
+                        </span>
+                      )}
+                      <div
+                        className={`h-px ${
+                          isCm
+                            ? 'w-2 bg-zinc-500 dark:bg-zinc-400'
+                            : 'w-1 bg-zinc-300 dark:bg-zinc-600'
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -top-5 -left-5 w-5 h-5 bg-zinc-200 dark:bg-zinc-800 border border-b-0 border-r-0 border-zinc-300 dark:border-zinc-700 flex items-center justify-center text-[7px] font-semibold text-zinc-600 dark:text-zinc-300 z-[901]"
+              >
+                cm
+              </div>
+            </>
+          )}
+
           {/* Subtle 10mm Snap Grid Overlay */}
           {snapEnabled && (
             <div
@@ -767,8 +926,7 @@ export function FreeformSheetCanvas({
             <div className="absolute inset-0 overflow-hidden">
               {sheetItems.map((item) => {
                 const page = pages.find((p) => p.pageNumber === item.pageNumber);
-                const imgSrc =
-                  tonedUrls[item.pageNumber] ?? page?.highResDataUrl ?? '';
+                const imgSrc = itemUrls[item.id] ?? page?.highResDataUrl ?? '';
                 const isSelected = item.id === selectedItemId;
 
                 return (
@@ -816,7 +974,13 @@ export function FreeformSheetCanvas({
                 transformOrigin: 'center center',
                 zIndex: 999,
               }}
-              className="pointer-events-none absolute border-2 border-blue-600"
+              className={`pointer-events-none absolute border-2 ${
+                selectedBleed?.exceedsSheet
+                  ? 'border-red-500'
+                  : selectedBleed?.exceedsMargin
+                  ? 'border-amber-500'
+                  : 'border-blue-600'
+              }`}
             >
               {/* Rotation Lollipop Handle */}
               <div className="absolute left-1/2 -top-7 -translate-x-1/2 flex flex-col items-center pointer-events-none">
@@ -836,6 +1000,13 @@ export function FreeformSheetCanvas({
                   key={h.id}
                   type="button"
                   aria-label={`Resize ${h.id}`}
+                  title={
+                    h.hx !== 0 && h.hy !== 0
+                      ? selectedItem.lockAspect
+                        ? 'Corner resize (proportional — hold Shift to unlock)'
+                        : 'Corner resize (free — hold Shift to lock ratio)'
+                      : 'Edge resize (independent width/height)'
+                  }
                   onPointerDown={(e) => startResize(e, selectedItem, h.hx, h.hy)}
                   style={{ cursor: h.cursor }}
                   className={`pointer-events-auto absolute ${h.className} ${

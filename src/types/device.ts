@@ -4,6 +4,27 @@ export interface UsbDeviceStatus {
 
 export type NUpLayout = '1-up' | '2x1' | '2x2' | '3x3' | '3x4';
 export type PageOrientation = 'portrait' | 'landscape';
+export type ScaleMode = 'auto' | 'uniform' | 'manual';
+export type PhysicalUnit = 'mm' | 'cm';
+export type CropUnit = 'mm' | 'cm' | '%';
+export type DuplexMode = 'off' | 'odd' | 'even';
+export type DuplexFlipEdge = 'long' | 'short';
+export type PrintQualityMode = 'smooth' | 'threshold' | 'ordered' | 'halftone';
+
+export interface CropRegion {
+  top: number; // normalized 0..0.49 trimmed from top edge of source page
+  bottom: number; // normalized 0..0.49 trimmed from bottom edge
+  left: number; // normalized 0..0.49 trimmed from left edge
+  right: number; // normalized 0..0.49 trimmed from right edge
+}
+
+export interface MaskRect {
+  id: string;
+  x: number; // normalized 0..1 relative to full source page width
+  y: number; // normalized 0..1 relative to full source page height
+  width: number; // normalized 0..1 width
+  height: number; // normalized 0..1 height
+}
 
 export interface PrintJobOptions {
   copies: number;
@@ -15,9 +36,16 @@ export interface PrintJobOptions {
   darkness: number; // -50 to +50 (0 = neutral)
   contrast: number; // 50 to 150 (100 = neutral)
   brightness: number; // 50 to 150 (100 = neutral)
-  scalePercent: number; // 50 to 150 (100 = default fit)
+  scalePercent: number; // 25 to 200 (100 = default fit)
+  scaleMode: ScaleMode;
   orientation: PageOrientation;
   nUp: NUpLayout;
+  printQualityMode: PrintQualityMode;
+  ditherThreshold: number; // 64 to 220 (default 136)
+  duplexMode: DuplexMode;
+  duplexFlipEdge: DuplexFlipEdge;
+  duplexRotateEven180: boolean;
+  showRuler: boolean;
 }
 
 export interface PlacedSheetItem {
@@ -32,6 +60,9 @@ export interface PlacedSheetItem {
   zIndex: number; // stacking order for overlapping items
   normAspect: number; // normalized width / height ratio (preserves true mm aspect ratio)
   lockAspect: boolean; // true = corner drag preserves proportions
+  crop?: CropRegion; // non-destructive source trim
+  masks?: MaskRect[]; // non-destructive whiteout / erase rectangles
+  physicalSizeMode?: boolean; // true = exact physical mm dimensions locked
 }
 
 export interface SnapGuide {

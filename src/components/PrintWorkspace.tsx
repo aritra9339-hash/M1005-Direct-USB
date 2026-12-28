@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Crop,
   Download,
   FileDown,
   FileText,
@@ -12,6 +15,7 @@ import {
   ImagePlus,
   Layers,
   LayoutGrid,
+  Lock,
   Maximize2,
   Minus,
   Moon,
@@ -19,18 +23,29 @@ import {
   Printer,
   RefreshCw,
   RotateCcw,
+  Ruler,
   ScanLine,
   SlidersHorizontal,
+  Smartphone,
   Square,
   Sun,
   Trash2,
+  Unlock,
   Upload,
   Usb,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getLayoutSheetIndices } from '../lib/layoutEngine';
+import {
+  PHONE_COVER_PRESETS,
+  applyCropToItem,
+  buildDuplexSheetOrder,
+  getItemBleedWarning,
+  getLayoutSheetIndices,
+  getSheetDimensionsMm,
+  setItemPhysicalSize,
+} from '../lib/layoutEngine';
 import {
   formatPageSelection,
   getNUpGrid,
@@ -40,15 +55,27 @@ import {
   renderPlacedItemsToSheets,
   type ComposedSheetResult,
 } from '../lib/pclProcessor';
+import { CropMaskModal } from './CropMaskModal';
 import { FreeformSheetCanvas } from './FreeformSheetCanvas';
 import { PageInspectorModal } from './PageInspectorModal';
+import {
+  PhoneBackCoverCanvasView,
+  PhoneBackCoverSidebarControls,
+  PhoneBackCoverSidebarFooter,
+  usePhoneCoverController,
+} from './PhoneBackCoverMaker';
 import type {
   AppUpdateInfo,
+  DuplexFlipEdge,
+  DuplexMode,
   NUpLayout,
+  PhysicalUnit,
   PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
   PrintProgress,
+  PrintQualityMode,
+  ScaleMode,
   ScanOptions,
   ScanProgress,
   UsbDeviceStatus,
@@ -60,8 +87,8 @@ import appIconUrl from '../assets/images/m1005_direct_icon_1794933987058.jpg';
 const APP_ICON_SRC = appIconUrl;
 
 interface PrintWorkspaceProps {
-  activeTab: 'print' | 'scan';
-  onTabChange: (tab: 'print' | 'scan') => void;
+  activeTab: 'print' | 'scan' | 'cover';
+  onTabChange: (tab: 'print' | 'scan' | 'cover') => void;
   usbStatus: UsbDeviceStatus;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -120,6 +147,33 @@ const N_UP_OPTIONS: Array<{ id: NUpLayout; label: string; title: string }> = [
   { id: '3x4', label: '3×4', title: '12 pages per sheet' },
 ];
 
+const PRINT_QUALITY_OPTIONS: Array<{
+  id: PrintQualityMode;
+  label: string;
+  title: string;
+}> = [
+  {
+    id: 'smooth',
+    label: 'Smooth Text',
+    title: 'Anti-speckle soft threshold — eliminates heavy dot-dot noise on text and clean graphics',
+  },
+  {
+    id: 'threshold',
+    label: 'Sharp B&W',
+    title: 'Crisp pure black & white threshold — best for scans, forms, and line art',
+  },
+  {
+    id: 'ordered',
+    label: 'Clean Screen',
+    title: 'Even Bayer 4×4 halftone screen — uniform shading without random speckling',
+  },
+  {
+    id: 'halftone',
+    label: 'Photo Halftone',
+    title: 'Floyd-Steinberg error diffusion — best for continuous-tone photographs',
+  },
+];
+
 export function PrintWorkspace({
   activeTab,
   onTabChange,
@@ -172,12 +226,15 @@ export function PrintWorkspace({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const addImagesInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
+  const phoneCoverController = usePhoneCoverController(usbStatus);
   const [isDragging, setIsDragging] = useState(false);
   const [viewMode, setViewMode] = useState<'sheet' | 'grid' | 'single'>('sheet');
   const [gridDensity, setGridDensity] = useState<'compact' | 'large'>('compact');
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [activeSheetIndex, setActiveSheetIndex] = useState(0);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [cropModalItemId, setCropModalItemId] = useState<string | null>(null);
+  const [physicalUnit, setPhysicalUnit] = useState<PhysicalUnit>('mm');
   const [showMarginGuides, setShowMarginGuides] = useState(true);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [composedSheets, setComposedSheets] = useState<ComposedSheetResult[]>([]);
@@ -247,7 +304,7 @@ export function PrintWorkspace({
     let cancelled = false;
     const delay = inspectorOpen ? 0 : 180;
     const timer = window.setTimeout(() => {
-      renderPlacedItemsToSheets(preparedDoc.pages, layoutItems, options, 'preview')
+      renderPlacedItemsToSheets(preparedDoc.pages, layoutItems, options, 'preview', true)
         .then((sheets) => {
           if (!cancelled) {
             setComposedSheets(sheets);
@@ -273,6 +330,8 @@ export function PrintWorkspace({
     options.contrast,
     options.brightness,
     options.orientation,
+    options.printQualityMode,
+    options.ditherThreshold,
   ]);
 
   useEffect(() => {
@@ -308,6 +367,12 @@ export function PrintWorkspace({
   }, [preparedDoc, viewMode, inlineZoom, activePageIndex, options.paperSize]);
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (activeTab === 'cover') {
+      // Let PhoneBackCoverCanvasView handle artwork drag-and-drop cleanly
+      dragCounterRef.current = 0;
+      setIsDragging(false);
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     dragCounterRef.current = 0;
@@ -382,7 +447,43 @@ export function PrintWorkspace({
   const nUpGrid = getNUpGrid(options.nUp, options.orientation);
   const hasToneOrLayoutOverrides = hasSheetTransformOverrides(options);
   const filterClass = options.grayscale ? 'grayscale contrast-[1.06]' : '';
-  const estimatedSheetCount = Math.max(1, sheetIndices.length);
+  const sheetMm = getSheetDimensionsMm(options.paperSize, options.orientation);
+  const duplexPlan = useMemo(
+    () =>
+      buildDuplexSheetOrder(
+        sheetIndices,
+        options.duplexMode,
+        options.duplexFlipEdge,
+        options.duplexRotateEven180
+      ),
+    [sheetIndices, options.duplexMode, options.duplexFlipEdge, options.duplexRotateEven180]
+  );
+  const estimatedSheetCount =
+    options.duplexMode === 'off' ? Math.max(1, sheetIndices.length) : duplexPlan.length;
+  const hasEmptyDuplexRun =
+    Boolean(preparedDoc) && options.duplexMode !== 'off' && duplexPlan.length === 0;
+  const canPrintEffective = canPrint && !hasEmptyDuplexRun;
+
+  const activeSheetItems = useMemo(
+    () =>
+      layoutItems
+        .filter((it) => it.sheetIndex === activeSheetIdx)
+        .sort((a, b) => b.zIndex - a.zIndex),
+    [layoutItems, activeSheetIdx]
+  );
+  const targetLayoutItem =
+    (selectedItemId ? layoutItems.find((it) => it.id === selectedItemId) : null) ??
+    activeSheetItems[0] ??
+    null;
+  const targetItemBleedWarning = targetLayoutItem
+    ? getItemBleedWarning(targetLayoutItem, sheetMm)
+    : null;
+  const activeCropItem = cropModalItemId
+    ? layoutItems.find((it) => it.id === cropModalItemId) ?? null
+    : null;
+  const activeCropPage = activeCropItem
+    ? pages.find((p) => p.pageNumber === activeCropItem.pageNumber) ?? null
+    : null;
 
   const handleSwitchToAllPages = () => {
     onOptionsChange({
@@ -488,9 +589,14 @@ export function PrintWorkspace({
       darkness: 0,
       contrast: 100,
       brightness: 100,
+      printQualityMode: 'smooth',
+      ditherThreshold: 136,
       scalePercent: 100,
+      scaleMode: 'auto',
       orientation: 'portrait',
       nUp: '1-up',
+      duplexMode: 'off',
+      duplexRotateEven180: false,
     });
   };
 
@@ -567,7 +673,11 @@ export function PrintWorkspace({
         </div>
 
         {/* Scrollable Sidebar Body */}
-        <div className="px-5 pb-5 flex-1 flex flex-col gap-5 overflow-y-auto min-h-0">
+        <div
+          className={`flex-1 flex flex-col overflow-y-auto min-h-0 ${
+            activeTab === 'cover' ? 'px-4 pb-4 gap-3' : 'px-5 pb-5 gap-5'
+          }`}
+        >
           {/* Printer Connection Status Card */}
           <div
             role="status"
@@ -622,18 +732,18 @@ export function PrintWorkspace({
             )}
           </div>
 
-          {/* Print / Scan Segmented Tab Switcher */}
+          {/* Print / Scan / Cover Segmented Tab Switcher */}
           <div
             role="tablist"
             aria-label="Printer mode"
-            className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 shrink-0"
+            className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 shrink-0"
           >
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'print'}
               onClick={() => onTabChange('print')}
-              className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 activeTab === 'print'
                   ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                   : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -648,7 +758,7 @@ export function PrintWorkspace({
               role="tab"
               aria-selected={activeTab === 'scan'}
               onClick={() => onTabChange('scan')}
-              className={`flex items-center justify-center gap-2 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 activeTab === 'scan'
                   ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
                   : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -657,9 +767,27 @@ export function PrintWorkspace({
               <ScanLine className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Scan</span>
             </button>
+
+            <button
+              type="button"
+              role="tab"
+              title="Phone Back Cover Maker"
+              aria-selected={activeTab === 'cover'}
+              onClick={() => onTabChange('cover')}
+              className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                activeTab === 'cover'
+                  ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Cover</span>
+            </button>
           </div>
 
-          {activeTab === 'print' ? (
+          {activeTab === 'cover' ? (
+            <PhoneBackCoverSidebarControls controller={phoneCoverController} />
+          ) : activeTab === 'print' ? (
             <>
               {/* Drag-and-Drop Zone */}
               <div>
@@ -1121,37 +1249,370 @@ export function PrintWorkspace({
                     )}
                   </div>
 
-                  {/* Scale / Zoom (%) */}
-                  <div className="space-y-1">
+                  {/* Page Scale Mode & Slider (Always active — never disabled on manual/N-up) */}
+                  <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs gap-2">
                       <label htmlFor="scale-slider" className="font-medium text-zinc-700 dark:text-zinc-300">
                         Page Scale
                       </label>
-                      <span className="font-medium text-zinc-900 dark:text-zinc-100 tabular-nums">
-                        {hasManualLayout ? 'Manual' : `${options.scalePercent}%`}
-                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {options.scalePercent !== 100 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOptionsChange({
+                                ...options,
+                                scalePercent: 100,
+                              })
+                            }
+                            className="text-[10px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                          >
+                            100%
+                          </button>
+                        )}
+                        <span className="font-medium text-zinc-900 dark:text-zinc-100 tabular-nums">
+                          {options.scalePercent}%
+                        </span>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800">
+                      {(
+                        [
+                          { id: 'auto', label: 'Auto', title: 'Keep explicit scale percentage when changing N-up layouts' },
+                          { id: 'uniform', label: 'Uniform', title: 'Apply scale percentage uniformly across all placed items' },
+                          { id: 'manual', label: 'Manual', title: 'Independent per-item drag/resize with live percentage adjustment' },
+                        ] as Array<{ id: ScaleMode; label: string; title: string }>
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          title={mode.title}
+                          onClick={() =>
+                            onOptionsChange({
+                              ...options,
+                              scaleMode: mode.id,
+                            })
+                          }
+                          className={`py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                            options.scaleMode === mode.id
+                              ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                              : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
                     </div>
                     <input
                       id="scale-slider"
                       type="range"
-                      min={50}
-                      max={150}
+                      min={25}
+                      max={200}
                       step={5}
                       value={options.scalePercent}
-                      disabled={hasManualLayout}
-                      title={
-                        hasManualLayout
-                          ? 'Manual item sizes are preserved. Click Reset to N-up Grid to apply uniform scale.'
-                          : 'Uniform scale inside N-up grid slots'
-                      }
+                      title="Scale items proportionally across sheets (exact physical-size items remain locked in mm)"
                       onChange={(e) =>
                         onOptionsChange({
                           ...options,
                           scalePercent: Number(e.target.value),
                         })
                       }
-                      className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer"
                     />
+                  </div>
+
+                  {/* Exact Physical Size / Phone Cover Mode */}
+                  {preparedDoc && targetLayoutItem && (
+                    <div className="p-3 rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-900 dark:text-zinc-100 min-w-0">
+                          <Ruler className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" aria-hidden="true" />
+                          <span className="truncate">Physical Size</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {(['mm', 'cm'] as const).map((unit) => (
+                            <button
+                              key={unit}
+                              type="button"
+                              onClick={() => setPhysicalUnit(unit)}
+                              className={`px-1.5 py-0.5 text-[10px] font-semibold rounded transition-colors ${
+                                physicalUnit === unit
+                                  ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                                  : 'text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800'
+                              }`}
+                            >
+                              {unit}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-0.5">
+                          <span className="block text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+                            Width ({physicalUnit})
+                          </span>
+                          <input
+                            type="number"
+                            step={physicalUnit === 'mm' ? 0.5 : 0.05}
+                            min={physicalUnit === 'mm' ? 5 : 0.5}
+                            max={physicalUnit === 'mm' ? 500 : 50}
+                            value={Number(
+                              (
+                                (targetLayoutItem.width * sheetMm.width) /
+                                (physicalUnit === 'cm' ? 10 : 1)
+                              ).toFixed(physicalUnit === 'cm' ? 2 : 1)
+                            )}
+                            onChange={(e) => {
+                              const raw = parseFloat(e.target.value);
+                              if (!Number.isFinite(raw) || raw <= 0) return;
+                              const nextWMm = physicalUnit === 'cm' ? raw * 10 : raw;
+                              const curHMm = targetLayoutItem.height * sheetMm.height;
+                              onUpdateLayoutItem(
+                                targetLayoutItem.id,
+                                setItemPhysicalSize(targetLayoutItem, nextWMm, curHMm, 'width', sheetMm),
+                                true
+                              );
+                            }}
+                            className="w-full px-2 py-1 text-xs font-medium tabular-nums rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="block text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+                            Height ({physicalUnit})
+                          </span>
+                          <input
+                            type="number"
+                            step={physicalUnit === 'mm' ? 0.5 : 0.05}
+                            min={physicalUnit === 'mm' ? 5 : 0.5}
+                            max={physicalUnit === 'mm' ? 500 : 50}
+                            value={Number(
+                              (
+                                (targetLayoutItem.height * sheetMm.height) /
+                                (physicalUnit === 'cm' ? 10 : 1)
+                              ).toFixed(physicalUnit === 'cm' ? 2 : 1)
+                            )}
+                            onChange={(e) => {
+                              const raw = parseFloat(e.target.value);
+                              if (!Number.isFinite(raw) || raw <= 0) return;
+                              const nextHMm = physicalUnit === 'cm' ? raw * 10 : raw;
+                              const curWMm = targetLayoutItem.width * sheetMm.width;
+                              onUpdateLayoutItem(
+                                targetLayoutItem.id,
+                                setItemPhysicalSize(targetLayoutItem, curWMm, nextHMm, 'height', sheetMm),
+                                true
+                              );
+                            }}
+                            className="w-full px-2 py-1 text-xs font-medium tabular-nums rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateLayoutItem(
+                              targetLayoutItem.id,
+                              { ...targetLayoutItem, lockAspect: !targetLayoutItem.lockAspect },
+                              true
+                            )
+                          }
+                          title={
+                            targetLayoutItem.lockAspect
+                              ? 'Aspect ratio locked — width & height scale proportionally. Click to unlock for free resizing.'
+                              : 'Free resize enabled — width & height change independently. Click to lock proportions.'
+                          }
+                          className={`flex-1 flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                            targetLayoutItem.lockAspect
+                              ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                              : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {targetLayoutItem.lockAspect ? (
+                            <Lock className="w-3 h-3" aria-hidden="true" />
+                          ) : (
+                            <Unlock className="w-3 h-3" aria-hidden="true" />
+                          )}
+                          <span>{targetLayoutItem.lockAspect ? 'Ratio Locked' : 'Free Resize'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateLayoutItem(
+                              targetLayoutItem.id,
+                              {
+                                ...targetLayoutItem,
+                                x: 0.5 - targetLayoutItem.width / 2,
+                                y: 0.5 - targetLayoutItem.height / 2,
+                              },
+                              true
+                            )
+                          }
+                          title="Center item horizontally and vertically on sheet"
+                          className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap"
+                        >
+                          Center
+                        </button>
+                      </div>
+
+                      <div className="space-y-1">
+                        <span className="block text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+                          Phone Back Cover Presets
+                        </span>
+                        <select
+                          aria-label="Apply phone back cover exact size preset"
+                          defaultValue=""
+                          onChange={(e) => {
+                            const preset = PHONE_COVER_PRESETS.find(
+                              (p) => p.label === e.target.value
+                            );
+                            if (preset) {
+                              onUpdateLayoutItem(
+                                targetLayoutItem.id,
+                                setItemPhysicalSize(
+                                  targetLayoutItem,
+                                  preset.widthMm,
+                                  preset.heightMm,
+                                  'both',
+                                  sheetMm
+                                ),
+                                true
+                              );
+                            }
+                            e.target.value = '';
+                          }}
+                          className="w-full px-2 py-1 text-[11px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-800 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          <option value="" disabled>
+                            Choose exact cover dimensions...
+                          </option>
+                          {PHONE_COVER_PRESETS.map((preset) => (
+                            <option key={preset.label} value={preset.label}>
+                              {preset.label} ({preset.widthMm} × {preset.heightMm} mm)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {targetItemBleedWarning?.message && (
+                        <div
+                          className={`flex items-start gap-1.5 px-2 py-1.5 rounded-md text-[10px] font-medium leading-snug ${
+                            targetItemBleedWarning.exceedsSheet
+                              ? 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/60'
+                              : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60'
+                          }`}
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" aria-hidden="true" />
+                          <span>{targetItemBleedWarning.message}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Duplex / Two-Sided Xerox Helper */}
+                  <div className="p-3 rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/75 dark:bg-zinc-900/50 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-900 dark:text-zinc-100">
+                        <BookOpen className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" aria-hidden="true" />
+                        <span>Duplex (Two-Sided)</span>
+                      </div>
+                      {options.duplexMode !== 'off' && (
+                        <span className="text-[10px] font-medium text-blue-600 dark:text-blue-400 tabular-nums whitespace-nowrap">
+                          {duplexPlan.length} {duplexPlan.length === 1 ? 'sheet' : 'sheets'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/80 dark:border-zinc-800">
+                      {(
+                        [
+                          { id: 'off', label: 'Off' },
+                          { id: 'odd', label: 'Odd (Front)' },
+                          { id: 'even', label: 'Even (Back)' },
+                        ] as Array<{ id: DuplexMode; label: string }>
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() =>
+                            onOptionsChange({ ...options, duplexMode: mode.id })
+                          }
+                          className={`py-1 text-[10px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                            options.duplexMode === mode.id
+                              ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                              : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {options.duplexMode !== 'off' && (
+                      <div className="space-y-2 pt-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+                            Flip Edge
+                          </span>
+                          <div className="flex items-center gap-1 p-0.5 rounded-md bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/80 dark:border-zinc-800">
+                            {(
+                              [
+                                { id: 'long', label: 'Long Edge' },
+                                { id: 'short', label: 'Short Edge' },
+                              ] as Array<{ id: DuplexFlipEdge; label: string }>
+                            ).map((edge) => (
+                              <button
+                                key={edge.id}
+                                type="button"
+                                onClick={() =>
+                                  onOptionsChange({
+                                    ...options,
+                                    duplexFlipEdge: edge.id,
+                                  })
+                                }
+                                className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors whitespace-nowrap ${
+                                  options.duplexFlipEdge === edge.id
+                                    ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                                    : 'text-zinc-500 dark:text-zinc-400'
+                                }`}
+                              >
+                                {edge.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {options.duplexMode === 'even' && (
+                          <label className="flex items-center justify-between gap-2 text-[10px] font-medium text-zinc-700 dark:text-zinc-300 cursor-pointer">
+                            <span>Rotate Even Pages 180°</span>
+                            <input
+                              type="checkbox"
+                              checked={options.duplexRotateEven180}
+                              onChange={(e) =>
+                                onOptionsChange({
+                                  ...options,
+                                  duplexRotateEven180: e.target.checked,
+                                })
+                              }
+                              className="w-3.5 h-3.5 rounded accent-blue-600"
+                            />
+                          </label>
+                        )}
+
+                        <p className="text-[10px] leading-snug text-zinc-500 dark:text-zinc-400">
+                          {duplexPlan.length === 0
+                            ? 'No matching sheets for this pass (add at least 2 sheets for Even backs).'
+                            : options.duplexMode === 'odd'
+                            ? `Order: sheets ${duplexPlan.map((s) => s.sheetNumber).join(', ')}. After printing, keep stack order, flip printed side down${
+                                options.duplexFlipEdge === 'short' ? ' (top edge in first)' : ''
+                              }, and re-insert into tray for Even (Back).`
+                            : `Reversed order: sheets ${duplexPlan.map((s) => s.sheetNumber).join(', ')}. Load Odd-printed stack face-down (${
+                                options.duplexFlipEdge === 'short' ? 'top edge toward feed rollers' : 'same leading edge'
+                              }) before printing.`}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   {/* Toner Darkness */}
@@ -1234,6 +1695,70 @@ export function PrintWorkspace({
                         className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer"
                       />
                     </div>
+                  </div>
+
+                  {/* Output Quality (Anti-Dither / Dot-Pattern Elimination) */}
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Output Quality
+                      </span>
+                      <span className="text-[10px] text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                        {options.printQualityMode === 'halftone'
+                          ? 'Error diffusion'
+                          : 'Anti-speckle'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800">
+                      {PRINT_QUALITY_OPTIONS.map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          title={mode.title}
+                          onClick={() =>
+                            onOptionsChange({
+                              ...options,
+                              printQualityMode: mode.id,
+                            })
+                          }
+                          className={`py-1 px-2 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                            options.printQualityMode === mode.id
+                              ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                              : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {options.printQualityMode !== 'ordered' && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <label htmlFor="threshold-slider" className="font-medium text-zinc-700 dark:text-zinc-300">
+                            Black / White Threshold
+                          </label>
+                          <span className="text-zinc-600 dark:text-zinc-400 tabular-nums">
+                            {options.ditherThreshold}
+                          </span>
+                        </div>
+                        <input
+                          id="threshold-slider"
+                          type="range"
+                          min={64}
+                          max={220}
+                          step={4}
+                          value={options.ditherThreshold}
+                          onChange={(e) =>
+                            onOptionsChange({
+                              ...options,
+                              ditherThreshold: Number(e.target.value),
+                            })
+                          }
+                          className="w-full h-1.5 rounded-lg bg-zinc-200 dark:bg-zinc-800 accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1372,8 +1897,17 @@ export function PrintWorkspace({
         </div>
 
         {/* Sticky Bottom Sidebar Action */}
-        <div className="p-5 border-t border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#1C1C1E] space-y-3 shrink-0">
-          {activeTab === 'print' ? (
+        <div
+          className={`border-t border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-[#1C1C1E] shrink-0 ${
+            activeTab === 'cover' ? 'p-4 space-y-2.5' : 'p-5 space-y-3'
+          }`}
+        >
+          {activeTab === 'cover' ? (
+            <PhoneBackCoverSidebarFooter
+              controller={phoneCoverController}
+              usbStatus={usbStatus}
+            />
+          ) : activeTab === 'print' ? (
             <>
               {printProgress && isPrinting && (
                 <div className="space-y-1.5">
@@ -1410,10 +1944,10 @@ export function PrintWorkspace({
 
               <button
                 type="button"
-                disabled={!canPrint}
+                disabled={!canPrintEffective}
                 onClick={onPrintNow}
                 className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#1C1C1E] ${
-                  canPrint
+                  canPrintEffective
                     ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-xs cursor-pointer'
                     : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
                 }`}
@@ -1422,6 +1956,14 @@ export function PrintWorkspace({
                 <span>
                   {isPrinting
                     ? 'Printing...'
+                    : hasEmptyDuplexRun
+                    ? options.duplexMode === 'even'
+                      ? 'No Even Back Sheets'
+                      : 'No Odd Front Sheets'
+                    : preparedDoc && options.duplexMode !== 'off'
+                    ? `Print ${estimatedSheetCount} ${
+                        options.duplexMode === 'odd' ? 'Front' : 'Back'
+                      } ${estimatedSheetCount === 1 ? 'Sheet' : 'Sheets'}`
                     : preparedDoc && (options.nUp !== '1-up' || hasManualLayout) && sheetIndices.length > 0
                     ? `Print ${estimatedSheetCount} ${
                         estimatedSheetCount === 1 ? 'Sheet' : 'Sheets'
@@ -1488,7 +2030,9 @@ export function PrintWorkspace({
 
       {/* Right Main Area */}
       <main className="flex-1 min-w-0 flex flex-col bg-[#F5F5F7] dark:bg-[#111113] overflow-hidden">
-        {activeTab === 'print' ? (
+        {activeTab === 'cover' ? (
+          <PhoneBackCoverCanvasView controller={phoneCoverController} />
+        ) : activeTab === 'print' ? (
           preparedDoc ? (
             <>
               {/* Clean Print Preview Toolbar */}
@@ -1762,6 +2306,36 @@ export function PrintWorkspace({
                         <span>Margins</span>
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOptionsChange({ ...options, showRuler: !options.showRuler })
+                        }
+                        aria-pressed={options.showRuler}
+                        title="Toggle 1:1 millimeter / centimeter ruler overlay on sheet canvas"
+                        className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                          options.showRuler
+                            ? 'border-blue-500/70 bg-blue-50 dark:bg-blue-950/35 text-blue-700 dark:text-blue-300'
+                            : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <Ruler className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Ruler</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!targetLayoutItem}
+                        onClick={() => {
+                          if (targetLayoutItem) setCropModalItemId(targetLayoutItem.id);
+                        }}
+                        title="Open precision Crop & Erase/Mask tool for the selected or top item"
+                        className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Crop className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Crop / Mask</span>
+                      </button>
+
                       <span aria-hidden="true" className="hidden sm:block h-4 w-px bg-zinc-200 dark:bg-zinc-800 mx-0.5" />
 
                       <button
@@ -1841,6 +2415,7 @@ export function PrintWorkspace({
                       onDeleteItem={onDeleteLayoutItem}
                       onReorderItem={onReorderLayoutItem}
                       onResetToNUp={onResetToNUp}
+                      onOpenCropModal={setCropModalItemId}
                       options={options}
                       zoom={inlineZoom}
                       showMargins={showMarginGuides}
@@ -2355,6 +2930,28 @@ export function PrintWorkspace({
           grayscale={false}
           paperSize={activeScan.paperSize === 'letter' ? 'letter' : 'a4'}
           onClose={() => setScanInspectorOpen(false)}
+        />
+      )}
+
+      {/* Precision Crop & Erase/Mask Modal */}
+      {activeCropItem && activeCropPage && (
+        <CropMaskModal
+          item={activeCropItem}
+          page={activeCropPage}
+          options={options}
+          onApply={(nextCrop, nextMasks) => {
+            const cropped = applyCropToItem(activeCropItem, activeCropPage, nextCrop, sheetMm);
+            onUpdateLayoutItem(
+              activeCropItem.id,
+              {
+                ...cropped,
+                masks: nextMasks.length > 0 ? nextMasks : undefined,
+              },
+              true
+            );
+            setCropModalItemId(null);
+          }}
+          onClose={() => setCropModalItemId(null)}
         />
       )}
     </div>

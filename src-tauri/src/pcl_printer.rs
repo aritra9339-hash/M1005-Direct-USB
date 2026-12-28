@@ -17,6 +17,95 @@ pub struct PrintJobRequest {
     pub selected_pages: Option<Vec<usize>>,
     pub file_bytes: Option<Vec<u8>>,
     pub raster_pages: Option<Vec<RasterPageInput>>,
+    #[serde(default)]
+    pub print_quality_mode: Option<String>,
+    #[serde(default)]
+    pub dither_threshold: Option<u8>,
+    #[serde(default)]
+    pub disable_dither: Option<bool>,
+    #[serde(default)]
+    pub darkness: Option<i32>,
+    #[serde(default)]
+    pub contrast: Option<u32>,
+    #[serde(default)]
+    pub brightness: Option<u32>,
+    #[serde(default)]
+    pub scale_mode: Option<String>,
+    #[serde(default)]
+    pub scale_percent: Option<u32>,
+    #[serde(default)]
+    pub duplex_mode: Option<String>,
+    #[serde(default)]
+    pub duplex_flip_edge: Option<String>,
+    #[serde(default)]
+    pub duplex_rotate_even_180: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RasterQualityMode {
+    Smooth,
+    Threshold,
+    Ordered,
+    Halftone,
+}
+
+impl RasterQualityMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            RasterQualityMode::Smooth => "smooth",
+            RasterQualityMode::Threshold => "threshold",
+            RasterQualityMode::Ordered => "ordered",
+            RasterQualityMode::Halftone => "halftone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RasterQualityOptions {
+    mode: RasterQualityMode,
+    threshold: f32,
+}
+
+const BAYER_4X4: [[f32; 4]; 4] = [
+    [0.0, 8.0, 2.0, 10.0],
+    [12.0, 4.0, 14.0, 6.0],
+    [3.0, 11.0, 1.0, 9.0],
+    [15.0, 7.0, 13.0, 5.0],
+];
+
+fn resolve_raster_quality(request: &PrintJobRequest) -> RasterQualityOptions {
+    let threshold = request
+        .dither_threshold
+        .map(|v| v.clamp(1, 254) as f32)
+        .unwrap_or(136.0);
+
+    let mode = match request
+        .print_quality_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("smooth") => RasterQualityMode::Smooth,
+        Some("threshold") => RasterQualityMode::Threshold,
+        Some("ordered") => RasterQualityMode::Ordered,
+        Some("halftone") => RasterQualityMode::Halftone,
+        _ if request.disable_dither == Some(true) => RasterQualityMode::Threshold,
+        _ if request.grayscale => RasterQualityMode::Halftone,
+        _ => RasterQualityMode::Threshold,
+    };
+
+    RasterQualityOptions { mode, threshold }
+}
+
+/// Fast stride check to detect crisp pre-binarized (0/255) line-art/text buffers
+/// so resizing uses `FilterType::Nearest` instead of blurring sharp edges into gray.
+fn is_prebinarized_gray(gray: &GrayImage) -> bool {
+    let raw = gray.as_raw();
+    if raw.is_empty() {
+        return false;
+    }
+    let step = (raw.len() / 32_768).max(1);
+    raw.iter().step_by(step).all(|&v| v <= 8 || v >= 247)
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,7 +199,7 @@ fn prepare_grayscale_page(img: DynamicImage, page_w: u32, page_h: u32) -> GrayIm
 
     if src_w == page_w && src_h == page_h {
         println!(
-            "[M1005 Print] Page layout: src={}x{} -> target={}x{} scale=1.000 fit={}x{} offset=(0,0)",
+            "[M1005 Print] Page layout: src={}x{} -> target={}x{} scale=1.000 fit={}x{} offset=(0,0) filter=none(exact-match)",
             src_w, src_h, page_w, page_h, page_w, page_h
         );
         return gray;
@@ -123,7 +212,13 @@ fn prepare_grayscale_page(img: DynamicImage, page_w: u32, page_h: u32) -> GrayIm
     let fit_w = ((src_w as f32 * scale).round() as u32).clamp(1, page_w);
     let fit_h = ((src_h as f32 * scale).round() as u32).clamp(1, page_h);
 
-    let resized = image::imageops::resize(&gray, fit_w, fit_h, FilterType::Triangle);
+    let prebinarized = is_prebinarized_gray(&gray);
+    let filter = if prebinarized {
+        FilterType::Nearest
+    } else {
+        FilterType::Triangle
+    };
+    let resized = image::imageops::resize(&gray, fit_w, fit_h, filter);
 
     let mut page = GrayImage::from_pixel(page_w, page_h, image::Luma([255u8]));
     let offset_x = (page_w - fit_w) / 2;
@@ -131,31 +226,45 @@ fn prepare_grayscale_page(img: DynamicImage, page_w: u32, page_h: u32) -> GrayIm
     image::imageops::overlay(&mut page, &resized, offset_x as i64, offset_y as i64);
 
     println!(
-        "[M1005 Print] Page layout: src={}x{} -> target={}x{} scale={:.3} fit={}x{} offset=({},{})",
-        src_w, src_h, page_w, page_h, scale, fit_w, fit_h, offset_x, offset_y
+        "[M1005 Print] Page layout: src={}x{} -> target={}x{} scale={:.3} fit={}x{} offset=({},{}) filter={}",
+        src_w,
+        src_h,
+        page_w,
+        page_h,
+        scale,
+        fit_w,
+        fit_h,
+        offset_x,
+        offset_y,
+        if prebinarized { "Nearest(prebinarized)" } else { "Triangle" }
     );
 
     page
 }
 
-/// Dithers `page` (`src_w x src_h`) and packs MSB-first 1-bpp pixels (`1` = black)
-/// into a `(geom.raster_x x geom.raster_y)` XQX plane buffer.
+/// Converts `img` (`src_w x src_h`) to MSB-first 1-bpp pixels (`1` = black)
+/// inside a `(geom.raster_x x geom.raster_y)` XQX plane buffer using `quality`:
+/// - `smooth` / `threshold`: direct threshold at `quality.threshold` (no error-diffusion speckling)
+/// - `ordered`: uniform 4x4 Bayer screen
+/// - `halftone`: Floyd-Steinberg error diffusion
 /// When `dpi <= 300`, `page` is half-res (`video_x/2 x raster_y/2`) and expanded 2x2 cleanly
 /// onto the native 600x600 M1005 raster grid.
 fn encode_xqx_bitmap(
     img: DynamicImage,
     geom: M1005PageGeometry,
     dpi: u32,
-    use_dithering: bool,
+    quality: RasterQualityOptions,
 ) -> Vec<u8> {
     let half_res = dpi <= 300;
     let render_w = if half_res { geom.video_x / 2 } else { geom.video_x };
     let render_h = if half_res { geom.raster_y / 2 } else { geom.raster_y };
 
     println!(
-        "[M1005 Print] Raster encode: requested_dpi={} mode={} render_canvas={}x{} xqx_video={}x{} xqx_raster={}x{}",
+        "[M1005 Print] Raster encode: requested_dpi={} mode={} quality={} threshold={:.0} render_canvas={}x{} xqx_video={}x{} xqx_raster={}x{}",
         dpi,
         if half_res { "300dpi-2x2-expand" } else { "600dpi-native" },
+        quality.mode.as_str(),
+        quality.threshold,
         render_w,
         render_h,
         geom.video_x,
@@ -165,19 +274,37 @@ fn encode_xqx_bitmap(
     );
 
     let page = prepare_grayscale_page(img, render_w, render_h);
-    let mut work: Vec<f32> = page.as_raw().iter().map(|&v| v as f32).collect();
-
     let w_usize = render_w as usize;
     let h_usize = render_h as usize;
     let out_row_bytes = (geom.raster_x / 8) as usize;
     let mut packed = vec![0u8; out_row_bytes * geom.raster_y as usize];
 
+    let mut work: Vec<f32> = if quality.mode == RasterQualityMode::Halftone {
+        page.as_raw().iter().map(|&v| v as f32).collect()
+    } else {
+        Vec::new()
+    };
+
+    let raw = page.as_raw();
+
     for y in 0..h_usize {
         for x in 0..w_usize {
             let idx = y * w_usize + x;
-            let old_px = work[idx].clamp(0.0, 255.0);
-            let is_black = old_px < 128.0;
-            let new_px = if is_black { 0.0 } else { 255.0 };
+            let (old_px, is_black) = match quality.mode {
+                RasterQualityMode::Smooth | RasterQualityMode::Threshold => {
+                    let px = raw[idx] as f32;
+                    (px, px < quality.threshold)
+                }
+                RasterQualityMode::Ordered => {
+                    let px = raw[idx] as f32;
+                    let bayer_thresh = ((BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0) * 255.0;
+                    (px, px < bayer_thresh)
+                }
+                RasterQualityMode::Halftone => {
+                    let px = work[idx].clamp(0.0, 255.0);
+                    (px, px < quality.threshold)
+                }
+            };
 
             if is_black {
                 if half_res {
@@ -195,7 +322,8 @@ fn encode_xqx_bitmap(
                 }
             }
 
-            if use_dithering {
+            if quality.mode == RasterQualityMode::Halftone {
+                let new_px = if is_black { 0.0 } else { 255.0 };
                 let err = old_px - new_px;
                 if x + 1 < w_usize {
                     work[idx + 1] += err * (7.0 / 16.0);
@@ -650,7 +778,7 @@ fn encode_raster_subset(
     selected_pages: Option<&[usize]>,
     geom: M1005PageGeometry,
     dpi: u32,
-    grayscale: bool,
+    quality: RasterQualityOptions,
 ) -> Result<Vec<Jbig1EncodedPage>, String> {
     let target_indices = resolve_selected_pages(selected_pages, raster_pages.len())?;
     let total = target_indices.len();
@@ -660,7 +788,7 @@ fn encode_raster_subset(
         let page = &raster_pages[page_num - 1];
         let rgba = image::RgbaImage::from_raw(page.width, page.height, page.rgba.clone())
             .ok_or_else(|| "Invalid page bitmap dimensions.".to_string())?;
-        let packed = encode_xqx_bitmap(DynamicImage::ImageRgba8(rgba), geom, dpi, grayscale);
+        let packed = encode_xqx_bitmap(DynamicImage::ImageRgba8(rgba), geom, dpi, quality);
         let jbig = encode_jbig1_bie(&packed, geom.raster_x, geom.raster_y)?;
         let bid_total: usize = jbig.bid_chunks.iter().map(|c| c.len()).sum();
         println!(
@@ -689,12 +817,25 @@ fn encode_raster_subset(
 }
 
 fn execute_print_sync(app: AppHandle, request: PrintJobRequest) -> Result<PrintJobResult, String> {
+    let quality = resolve_raster_quality(&request);
+
     println!(
-        "[M1005 Print] === Starting print_job === file='{}' mime='{}' copies={} grayscale={} dpi={} paper='{}' selected_pages={:?} file_bytes={:?} raster_pages={:?}",
+        "[M1005 Print] === Starting print_job === file='{}' mime='{}' copies={} grayscale={} quality={} threshold={:.0} disable_dither={:?} darkness={:?} contrast={:?} brightness={:?} scale={:?}({:?}%) duplex={:?}/{:?}/rot180={:?} dpi={} paper='{}' selected_pages={:?} file_bytes={:?} raster_pages={:?}",
         request.file_name,
         request.mime_type,
         request.copies,
         request.grayscale,
+        quality.mode.as_str(),
+        quality.threshold,
+        request.disable_dither,
+        request.darkness,
+        request.contrast,
+        request.brightness,
+        request.scale_mode,
+        request.scale_percent,
+        request.duplex_mode,
+        request.duplex_flip_edge,
+        request.duplex_rotate_even_180,
         request.dpi,
         request.paper_size,
         request.selected_pages,
@@ -734,7 +875,7 @@ fn execute_print_sync(app: AppHandle, request: PrintJobRequest) -> Result<PrintJ
                 )?;
                 let total = imgs.len();
                 for (idx, img) in imgs.into_iter().enumerate() {
-                    let packed = encode_xqx_bitmap(img, geom, request.dpi, request.grayscale);
+                    let packed = encode_xqx_bitmap(img, geom, request.dpi, quality);
                     let jbig = encode_jbig1_bie(&packed, geom.raster_x, geom.raster_y)?;
                     let bid_total: usize = jbig.bid_chunks.iter().map(|c| c.len()).sum();
                     println!(
@@ -767,7 +908,7 @@ fn execute_print_sync(app: AppHandle, request: PrintJobRequest) -> Result<PrintJ
                         selected_slice,
                         geom,
                         request.dpi,
-                        request.grayscale,
+                        quality,
                     )?;
                 } else {
                     return Err(
@@ -790,7 +931,7 @@ fn execute_print_sync(app: AppHandle, request: PrintJobRequest) -> Result<PrintJ
                 img.width(),
                 img.height()
             );
-            let packed = encode_xqx_bitmap(img, geom, request.dpi, request.grayscale);
+            let packed = encode_xqx_bitmap(img, geom, request.dpi, quality);
             let jbig = encode_jbig1_bie(&packed, geom.raster_x, geom.raster_y)?;
             let bid_total: usize = jbig.bid_chunks.iter().map(|c| c.len()).sum();
             println!(
@@ -812,7 +953,7 @@ fn execute_print_sync(app: AppHandle, request: PrintJobRequest) -> Result<PrintJ
             selected_slice,
             geom,
             request.dpi,
-            request.grayscale,
+            quality,
         )?;
     } else {
         return Err("No document data provided.".to_string());

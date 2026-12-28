@@ -1,12 +1,22 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { getLayoutSheetIndices, getSheetDimensionsMm } from './layoutEngine';
+import {
+  buildDuplexSheetOrder,
+  clampCropRegion,
+  getLayoutSheetIndices,
+  getSheetDimensionsMm,
+  hasActiveCrop,
+  hasActiveMasks,
+} from './layoutEngine';
 import type {
+  CropRegion,
+  MaskRect,
   NUpLayout,
   PageOrientation,
   PlacedSheetItem,
   PreparedPrintDocument,
   PrintJobOptions,
+  PrintQualityMode,
   RenderedPagePreview,
 } from '../types/device';
 
@@ -83,7 +93,20 @@ export function hasSheetTransformOverrides(options: PrintJobOptions): boolean {
     options.brightness !== 100 ||
     options.scalePercent !== 100 ||
     options.orientation !== 'portrait' ||
-    options.nUp !== '1-up'
+    options.nUp !== '1-up' ||
+    options.duplexMode !== 'off' ||
+    options.printQualityMode !== 'halftone'
+  );
+}
+
+export function hasItemCustomTransforms(items?: PlacedSheetItem[]): boolean {
+  if (!items || items.length === 0) return false;
+  return items.some(
+    (it) =>
+      hasActiveCrop(it.crop) ||
+      hasActiveMasks(it) ||
+      it.physicalSizeMode === true ||
+      Math.abs(it.rotation) > 0.1
   );
 }
 
@@ -694,17 +717,34 @@ export async function renderPdfPageForZoom(
   }
 }
 
+const BAYER_4X4 = [
+  [0, 8, 2, 10],
+  [12, 4, 14, 6],
+  [3, 11, 1, 9],
+  [15, 7, 13, 5],
+];
+
 /**
- * Applies Toner Darkness, Contrast, Brightness, and optional Grayscale via a 256-entry LUT.
- * Gamma-based darkness keeps clean white paper (#FFFFFF) pure white with zero background haze.
+ * Applies Toner Darkness, Contrast, Brightness, Grayscale, and anti-dither print
+ * quality mode (`smooth`, `threshold`, `ordered`, or `halftone`) to a canvas.
+ * Gamma-based darkness keeps clean white paper (#FFFFFF) pure white with zero haze.
  */
 export function applyXeroxToneAdjustments(
   canvas: HTMLCanvasElement,
-  options: Pick<PrintJobOptions, 'darkness' | 'contrast' | 'brightness' | 'grayscale'>
+  options: Pick<
+    PrintJobOptions,
+    'darkness' | 'contrast' | 'brightness' | 'grayscale'
+  > & {
+    printQualityMode?: PrintQualityMode;
+    ditherThreshold?: number;
+    applyBinarization?: boolean;
+  }
 ): void {
+  const qualityMode = options.printQualityMode;
+  const shouldBinarize = Boolean(options.applyBinarization && qualityMode);
   const needsTone =
     options.darkness !== 0 || options.contrast !== 100 || options.brightness !== 100;
-  if (!needsTone && !options.grayscale) return;
+  if (!needsTone && !options.grayscale && !shouldBinarize) return;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -731,10 +771,13 @@ export function applyXeroxToneAdjustments(
     lut[i] = Math.round(Math.max(0, Math.min(1, v)) * 255);
   }
 
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const w = canvas.width;
+  const h = canvas.height;
+  const imageData = ctx.getImageData(0, 0, w, h);
   const data = imageData.data;
 
-  if (options.grayscale) {
+  // Step 1: Apply tonal LUT + optional grayscale conversion
+  if (options.grayscale || shouldBinarize) {
     for (let i = 0; i < data.length; i += 4) {
       const luma = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
       const adj = lut[luma];
@@ -750,7 +793,143 @@ export function applyXeroxToneAdjustments(
     }
   }
 
+  // Step 2: Print quality / anti-dither stage
+  if (shouldBinarize && qualityMode) {
+    const threshold = Math.max(64, Math.min(220, options.ditherThreshold ?? 136));
+
+    if (qualityMode === 'smooth') {
+      // Anti-speckle document/text mode:
+      // Clamps paper haze (>= 240) to pure white and solid dark fills (<= threshold-20)
+      // to pure black, then applies a clean threshold with zero error-diffusion dots.
+      const blackFloor = Math.max(0, threshold - 20);
+      for (let i = 0; i < data.length; i += 4) {
+        const px = data[i];
+        let out: number;
+        if (px >= 240) {
+          out = 255;
+        } else if (px <= blackFloor) {
+          out = 0;
+        } else {
+          out = px < threshold ? 0 : 255;
+        }
+        data[i] = out;
+        data[i + 1] = out;
+        data[i + 2] = out;
+      }
+    } else if (qualityMode === 'threshold') {
+      // Razor-sharp pure binary line-art/text threshold
+      for (let i = 0; i < data.length; i += 4) {
+        const out = data[i] < threshold ? 0 : 255;
+        data[i] = out;
+        data[i + 1] = out;
+        data[i + 2] = out;
+      }
+    } else if (qualityMode === 'ordered') {
+      // Clean 4x4 Bayer ordered halftone screen (uniform dots, zero random speckling/worms)
+      for (let y = 0; y < h; y++) {
+        const row = BAYER_4X4[y & 3];
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const v = data[i];
+          let out: number;
+          if (v >= 242) {
+            out = 255;
+          } else if (v <= 18) {
+            out = 0;
+          } else {
+            const bayerThreshold = ((row[x & 3] + 0.5) / 16) * 255;
+            out = v > bayerThreshold ? 255 : 0;
+          }
+          data[i] = out;
+          data[i + 1] = out;
+          data[i + 2] = out;
+        }
+      }
+    } else if (qualityMode === 'halftone') {
+      // Photo halftone: Floyd-Steinberg error diffusion for smooth gradients
+      const work = new Float32Array(w * h);
+      for (let p = 0; p < w * h; p++) {
+        work[p] = data[p * 4];
+      }
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x;
+          const oldPx = Math.max(0, Math.min(255, work[idx]));
+          const isBlack = oldPx < threshold;
+          const newPx = isBlack ? 0 : 255;
+          const err = oldPx - newPx;
+          if (x + 1 < w) work[idx + 1] += err * (7 / 16);
+          if (y + 1 < h) {
+            if (x > 0) work[idx + w - 1] += err * (3 / 16);
+            work[idx + w] += err * (5 / 16);
+            if (x + 1 < w) work[idx + w + 1] += err * (1 / 16);
+          }
+          const out = isBlack ? 0 : 255;
+          const i = idx * 4;
+          data[i] = out;
+          data[i + 1] = out;
+          data[i + 2] = out;
+        }
+      }
+    }
+  }
+
   ctx.putImageData(imageData, 0, 0);
+}
+
+/**
+ * Draws an image with non-destructive whiteout masks and crop region applied cleanly.
+ */
+function renderCroppedMaskedCanvas(
+  img: HTMLImageElement,
+  crop?: CropRegion,
+  masks?: MaskRect[],
+  maxEdge?: number
+): HTMLCanvasElement {
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  const c = clampCropRegion(crop);
+
+  const sx = Math.round(c.left * srcW);
+  const sy = Math.round(c.top * srcH);
+  const sw = Math.max(1, Math.round(srcW * (1 - c.left - c.right)));
+  const sh = Math.max(1, Math.round(srcH * (1 - c.top - c.bottom)));
+
+  let outW = sw;
+  let outH = sh;
+  if (maxEdge && Math.max(sw, sh) > maxEdge) {
+    const scale = maxEdge / Math.max(sw, sh);
+    outW = Math.max(1, Math.round(sw * scale));
+    outH = Math.max(1, Math.round(sh * scale));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+
+  // Paint non-destructive whiteout/erase masks (stored in full source page coords)
+  if (masks && masks.length > 0) {
+    ctx.fillStyle = '#ffffff';
+    const scaleX = outW / sw;
+    const scaleY = outH / sh;
+    for (const m of masks) {
+      const mx = (m.x * srcW - sx) * scaleX;
+      const my = (m.y * srcH - sy) * scaleY;
+      const mw = m.width * srcW * scaleX;
+      const mh = m.height * srcH * scaleY;
+      ctx.fillRect(mx, my, mw, mh);
+    }
+  }
+
+  return canvas;
 }
 
 export interface ComposedSheetResult {
@@ -856,7 +1035,10 @@ export async function renderComposedSheets(
       ctx.restore();
     });
 
-    applyXeroxToneAdjustments(canvas, options);
+    applyXeroxToneAdjustments(canvas, {
+      ...options,
+      applyBinarization: mode === 'print',
+    });
 
     // For physical M1005 Portrait short-edge feed, rotate Landscape composed sheets 90deg clockwise
     let outputCanvas = canvas;
@@ -902,56 +1084,75 @@ export async function renderComposedSheets(
 }
 
 /**
- * Generates a pixel-accurate toned data URL for a single source page so interactive
- * free-form dragging/resizing stays 60fps while matching print output tone exactly.
+ * Generates a pixel-accurate toned + cropped + masked data URL for an item so interactive
+ * free-form dragging/resizing stays 60fps while matching print output tone & crop exactly.
  */
 export async function renderTonedPageUrl(
   sourceDataUrl: string,
-  options: Pick<PrintJobOptions, 'darkness' | 'contrast' | 'brightness' | 'grayscale'>
+  options: Pick<
+    PrintJobOptions,
+    'darkness' | 'contrast' | 'brightness' | 'grayscale' | 'printQualityMode' | 'ditherThreshold'
+  >,
+  crop?: CropRegion,
+  masks?: MaskRect[]
 ): Promise<string> {
+  const needsCropOrMask = hasActiveCrop(crop) || Boolean(masks && masks.length > 0);
   const needsTone =
     options.darkness !== 0 ||
     options.contrast !== 100 ||
     options.brightness !== 100 ||
     options.grayscale;
-  if (!needsTone) {
+  const needsPreviewBinarize =
+    options.printQualityMode === 'threshold' ||
+    options.printQualityMode === 'ordered';
+
+  if (!needsTone && !needsCropOrMask && !needsPreviewBinarize) {
     return sourceDataUrl;
   }
 
   const img = await loadImageFromDataUrl(sourceDataUrl);
-  const srcW = img.naturalWidth || img.width;
-  const srcH = img.naturalHeight || img.height;
   // Cap interactive preview texture at 1200px long edge for crisp Retina + fast slider updates
-  const maxEdge = 1200;
-  const scale = Math.max(srcW, srcH) > maxEdge ? maxEdge / Math.max(srcW, srcH) : 1;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(srcW * scale));
-  canvas.height = Math.max(1, Math.round(srcH * scale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return sourceDataUrl;
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  applyXeroxToneAdjustments(canvas, options);
+  const canvas = renderCroppedMaskedCanvas(img, crop, masks, 1200);
+  applyXeroxToneAdjustments(canvas, {
+    ...options,
+    applyBinarization: needsPreviewBinarize,
+  });
   return canvas.toDataURL('image/png');
 }
 
 /**
  * Renders free-form placed items onto output sheets using exact normalized (0..1)
- * coordinates, dimensions, stacking order (zIndex), and rotation angles.
+ * coordinates, dimensions, stacking order (zIndex), crop, whiteout masks, rotation,
+ * manual duplex odd/even ordering, and anti-dither print quality mode.
  * For physical HP LaserJet M1005 feed in Landscape mode, rotates output 90° clockwise.
  */
 export async function renderPlacedItemsToSheets(
   pages: RenderedPagePreview[],
   items: PlacedSheetItem[],
   options: PrintJobOptions,
-  mode: 'preview' | 'print'
+  mode: 'preview' | 'print',
+  ignoreDuplexOrder = false
 ): Promise<ComposedSheetResult[]> {
-  const sheetIndices = getLayoutSheetIndices(items);
-  if (sheetIndices.length === 0) {
+  const allSheetIndices = getLayoutSheetIndices(items);
+  if (allSheetIndices.length === 0) {
+    return [];
+  }
+
+  const sheetPlan = ignoreDuplexOrder
+    ? allSheetIndices.map((sheetIndex, i) => ({
+        sheetIndex,
+        sheetNumber: i + 1,
+        side: 'front' as const,
+        rotate180: false,
+      }))
+    : buildDuplexSheetOrder(
+        allSheetIndices,
+        options.duplexMode,
+        options.duplexFlipEdge,
+        options.duplexRotateEven180
+      );
+
+  if (sheetPlan.length === 0) {
     return [];
   }
 
@@ -979,10 +1180,9 @@ export async function renderPlacedItemsToSheets(
 
   const results: ComposedSheetResult[] = [];
 
-  for (let idx = 0; idx < sheetIndices.length; idx++) {
-    const sheetIdx = sheetIndices[idx];
+  for (const plan of sheetPlan) {
     const sheetItems = items
-      .filter((it) => it.sheetIndex === sheetIdx)
+      .filter((it) => it.sheetIndex === plan.sheetIndex)
       .sort((a, b) => a.zIndex - b.zIndex);
 
     const canvas = document.createElement('canvas');
@@ -998,9 +1198,20 @@ export async function renderPlacedItemsToSheets(
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, logicalW, logicalH);
 
+    if (plan.rotate180) {
+      ctx.save();
+      ctx.translate(logicalW, logicalH);
+      ctx.rotate(Math.PI);
+    }
+
     for (const item of sheetItems) {
       const img = imageMap.get(item.pageNumber);
       if (!img) continue;
+
+      const sourceSurface =
+        hasActiveCrop(item.crop) || hasActiveMasks(item)
+          ? renderCroppedMaskedCanvas(img, item.crop, item.masks)
+          : img;
 
       const px = item.x * logicalW;
       const py = item.y * logicalH;
@@ -1014,11 +1225,19 @@ export async function renderPlacedItemsToSheets(
       if (item.rotation !== 0) {
         ctx.rotate((item.rotation * Math.PI) / 180);
       }
-      ctx.drawImage(img, -pw / 2, -ph / 2, pw, ph);
+      ctx.drawImage(sourceSurface, -pw / 2, -ph / 2, pw, ph);
       ctx.restore();
     }
 
-    applyXeroxToneAdjustments(canvas, options);
+    if (plan.rotate180) {
+      ctx.restore();
+    }
+
+    // In 'print' mode apply exact binarization/anti-dither so printer outputs crisp blacks with zero speckles
+    applyXeroxToneAdjustments(canvas, {
+      ...options,
+      applyBinarization: mode === 'print',
+    });
 
     let outputCanvas = canvas;
     if (mode === 'print' && options.orientation === 'landscape') {
@@ -1049,7 +1268,7 @@ export async function renderPlacedItemsToSheets(
     }
 
     results.push({
-      sheetNumber: idx + 1,
+      sheetNumber: plan.sheetNumber,
       width: outputCanvas.width,
       height: outputCanvas.height,
       dataUrl: mode === 'preview' ? outputCanvas.toDataURL('image/png') : '',

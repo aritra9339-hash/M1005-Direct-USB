@@ -1,6 +1,7 @@
 import {
   buildPdfBlobFromDataUrl,
   buildPclStreamFromPages,
+  hasItemCustomTransforms,
   hasSheetTransformOverrides,
   parsePageRange,
   renderComposedSheets,
@@ -159,6 +160,7 @@ export async function executeDirectPrint(
 
   const useComposedSheets =
     useCustomLayout ||
+    hasItemCustomTransforms(layoutItems) ||
     !doc.isNativePrintFile ||
     !doc.rawBytes ||
     doc.rawBytes.length === 0 ||
@@ -170,21 +172,27 @@ export async function executeDirectPrint(
     let rasterPagesArg: Array<{ width: number; height: number; rgba: number[] }> | null =
       null;
 
+    // For Smooth Text, Sharp B&W, and Clean Ordered Screen modes our canvas already
+    // outputs clean anti-speckle 0/255 pixels; disabling Rust's forced Floyd-Steinberg
+    // flag (`grayscale`) eliminates dot-dot speckling immediately even on v1.0.9 builds.
+    const enableRustFloydSteinberg =
+      options.grayscale && options.printQualityMode === 'halftone';
+
     if (useComposedSheets) {
+      const hasPlaced = Boolean(layoutItems && layoutItems.length > 0);
       const composed =
-        useCustomLayout && layoutItems
+        (useCustomLayout || hasPlaced) && layoutItems
           ? await renderPlacedItemsToSheets(doc.pages, layoutItems, options, 'print')
           : await renderComposedSheets(doc.pages, selectedPageNumbers, options, 'print');
 
       if (composed.length === 0) {
-        throw new Error('No sheets produced for printing.');
+        throw new Error('No sheets produced for the selected print / duplex mode.');
       }
       rasterPagesArg = composed.map((s) => ({
         width: s.width,
         height: s.height,
         rgba: s.rgba ?? [],
       }));
-      // Pages have already been filtered, placed, rotated, and toned onto sheets
       selectedPagesArg = null;
     } else {
       fileBytesArg = Array.from(doc.rawBytes);
@@ -194,7 +202,12 @@ export async function executeDirectPrint(
       fileName: doc.fileName,
       mimeType: doc.mimeType,
       copies: options.copies,
-      grayscale: options.grayscale,
+      grayscale: enableRustFloydSteinberg,
+      printQualityMode: options.printQualityMode,
+      ditherThreshold: options.ditherThreshold,
+      duplexMode: options.duplexMode,
+      duplexFlipEdge: options.duplexFlipEdge,
+      duplexRotateEven180: options.duplexRotateEven180,
       dpi: options.dpi,
       paperSize: options.paperSize,
       selectedPages: selectedPagesArg,
@@ -210,12 +223,25 @@ export async function executeDirectPrint(
         fileName: doc.fileName,
         mimeType: doc.mimeType,
         copies: options.copies,
-        grayscale: options.grayscale,
+        // Backward-compatible flag consumed by current pcl_printer.rs (controls Floyd-Steinberg)
+        grayscale: enableRustFloydSteinberg,
         dpi: options.dpi,
         paperSize: options.paperSize,
         selectedPages: selectedPagesArg,
         fileBytes: fileBytesArg,
         rasterPages: rasterPagesArg,
+        // Explicit quality/tone/duplex parameters ready for v1.0.10 src-tauri backend
+        printQualityMode: options.printQualityMode,
+        ditherThreshold: options.ditherThreshold,
+        disableDither: options.printQualityMode !== 'halftone',
+        darkness: options.darkness,
+        contrast: options.contrast,
+        brightness: options.brightness,
+        scaleMode: options.scaleMode,
+        scalePercent: options.scalePercent,
+        duplexMode: options.duplexMode,
+        duplexFlipEdge: options.duplexFlipEdge,
+        duplexRotateEven180: options.duplexRotateEven180,
       },
     });
 
@@ -294,6 +320,77 @@ export async function executeDirectPrint(
   }
 
   return { pagesPrinted: totalPagesToPrint };
+}
+
+/**
+ * Prints an exact 1:1 millimeter A4 Phone Back Cover PNG directly to the HP LaserJet M1005.
+ * Uses `fileBytes` (`mimeType: "image/png"`) at native M1005 raster geometry (`4784×6848` at
+ * 600 DPI or `2392×3424` at 300 DPI) so `src-tauri`'s `prepare_grayscale_page` skips resizing
+ * completely — zero Triangle blur, tiny IPC payload, and dead-accurate physical millimeters.
+ */
+export async function executePhoneCoverPrint(
+  pngBytes: Uint8Array,
+  options: {
+    fileName: string;
+    dpi: 300 | 600;
+    enablePhotoDither: boolean;
+    testOutlineOnly: boolean;
+  },
+  usbStatus: UsbDeviceStatus,
+  onProgress: (p: PrintProgress) => void
+): Promise<{ pagesPrinted: number }> {
+  if (!usbStatus.connected) {
+    throw new Error('Printer is disconnected. Connect the USB cable to print.');
+  }
+
+  onProgress({ percent: 18, currentPage: 1, totalPages: 1 });
+
+  if (isTauriRuntime()) {
+    console.log('[M1005 Direct] Invoking print_job (Phone Back Cover 1:1):', {
+      fileName: options.fileName,
+      dpi: options.dpi,
+      enablePhotoDither: options.enablePhotoDither,
+      testOutlineOnly: options.testOutlineOnly,
+      byteCount: pngBytes.length,
+    });
+
+    const result = await invokeTauri<{ success: boolean; pagesPrinted: number }>('print_job', {
+      request: {
+        fileName: options.fileName,
+        mimeType: 'image/png',
+        copies: 1,
+        // Disable Rust Floyd-Steinberg for Crisp Line-Art and Draft Test Outline prints
+        grayscale: options.enablePhotoDither && !options.testOutlineOnly,
+        dpi: options.dpi,
+        paperSize: 'a4',
+        selectedPages: null,
+        fileBytes: Array.from(pngBytes),
+        rasterPages: null,
+        printQualityMode:
+          options.testOutlineOnly || !options.enablePhotoDither ? 'threshold' : 'halftone',
+        ditherThreshold: 128,
+        disableDither: options.testOutlineOnly || !options.enablePhotoDither,
+        darkness: 0,
+        contrast: 100,
+        brightness: 100,
+        scaleMode: 'auto',
+        scalePercent: 100,
+        duplexMode: 'off',
+        duplexFlipEdge: 'long',
+        duplexRotateEven180: false,
+      },
+    });
+
+    onProgress({ percent: 100, currentPage: 1, totalPages: 1 });
+    return { pagesPrinted: result.pagesPrinted };
+  }
+
+  // Browser preview simulation when not running inside Tauri desktop app
+  await new Promise((r) => setTimeout(r, 320));
+  onProgress({ percent: 65, currentPage: 1, totalPages: 1 });
+  await new Promise((r) => setTimeout(r, 300));
+  onProgress({ percent: 100, currentPage: 1, totalPages: 1 });
+  return { pagesPrinted: 1 };
 }
 
 export async function checkAppUpdates(): Promise<AppUpdateInfo> {
