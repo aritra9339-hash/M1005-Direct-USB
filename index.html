@@ -1,9 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>M1005 Direct</title>
+    <script>
+      try {
+        if (localStorage.getItem('m1005-theme') === 'light') {
+          document.documentElement.classList.remove('dark');
+        }
+      } catch (e) {}
+    </script>
     <meta name="description" content="Direct USB printing utility for HP LaserJet M1005 on macOS." />
     <meta property="og:title" content="M1005 Direct" />
     <meta property="og:description" content="Direct USB printing utility for HP LaserJet M1005 on macOS." />

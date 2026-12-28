@@ -57,10 +57,22 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+const THEME_STORAGE_KEY = 'm1005-theme';
+
+function loadInitialTheme(): 'light' | 'dark' {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'dark';
+}
+
 export default function App() {
   const tauriMode = isTauriRuntime();
 
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
   const [activeTab, setActiveTab] = useState<'print' | 'scan' | 'cover'>('print');
   const [usbStatus, setUsbStatus] = useState<UsbDeviceStatus>({ connected: false });
   const [webUsbDevice, setWebUsbDevice] = useState<WebUsbDevice | null>(null);
@@ -69,7 +81,7 @@ export default function App() {
   const [printOptions, setPrintOptions] = useState<PrintJobOptions>({
     copies: 1,
     grayscale: true,
-    dpi: 300,
+    dpi: 600,
     paperSize: 'a4',
     pageRangeMode: 'all',
     pageRangeInput: '',
@@ -80,7 +92,7 @@ export default function App() {
     scaleMode: 'auto',
     orientation: 'portrait',
     nUp: '1-up',
-    printQualityMode: 'smooth',
+    printQualityMode: 'threshold',
     ditherThreshold: 136,
     duplexMode: 'off',
     duplexFlipEdge: 'long',
@@ -131,6 +143,11 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
   }, [theme]);
 
   // Keep @page print CSS synced with selected A4/Letter & Portrait/Landscape

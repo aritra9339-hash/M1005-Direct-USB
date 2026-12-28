@@ -4,6 +4,7 @@ export type CameraCutoutStyle = 'dashed' | 'knockout' | 'none';
 export type CoverRasterMode = 'lineart' | 'photo';
 export type CoverFitMode = 'cover' | 'contain';
 export type CameraShapeKind = 'circle' | 'rect';
+export type CameraProfileMode = 'custom' | 'redmi-12-5g';
 
 export interface PhoneCoverPreset {
   id: PhoneCoverPresetId;
@@ -44,6 +45,7 @@ export interface CustomCameraShape {
 
 export interface CameraCutoutConfig {
   enabled: boolean;
+  profileMode: CameraProfileMode;
   style: CameraCutoutStyle;
   topOffsetMm: number; // Top edge of cover to center of upper main lens ring
   leftOffsetMm: number; // Left edge of cover to center of main lens rings
@@ -52,7 +54,7 @@ export interface CameraCutoutConfig {
   flashOffsetXMm: number; // Horizontal distance from main lens center to flash center
   flashOffsetYMm: number; // Vertical offset from upper lens center to flash center
   flashDiameterMm: number; // Diameter of smaller flash/sensor ring
-  customShapes: CustomCameraShape[]; // Editable shapes used in 'custom' preset mode
+  customShapes: CustomCameraShape[]; // Editable shapes used in 'custom' camera mode
 }
 
 export interface ArtworkCrop {

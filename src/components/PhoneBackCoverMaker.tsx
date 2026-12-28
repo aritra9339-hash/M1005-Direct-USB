@@ -11,11 +11,13 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Pencil,
   Plus,
   Printer,
   RotateCcw,
   RotateCw,
   Ruler,
+  Save,
   Scan,
   Smartphone,
   Sparkles,
@@ -49,6 +51,7 @@ import type { PrintProgress, UsbDeviceStatus } from '../types/device';
 import type {
   ArtworkCrop,
   CameraCutoutStyle,
+  CameraProfileMode,
   CameraShapeKind,
   CoverFitMode,
   CoverRasterMode,
@@ -60,6 +63,65 @@ import type {
 } from '../types/phoneCover';
 
 const CUSTOM_SIZES_STORAGE_KEY = 'm1005-custom-phone-sizes-v1';
+const MY_REDMI_CAMERA_STORAGE_KEY = 'm1005-my-redmi-12-5g-camera-v1';
+
+interface RedmiCameraCalibration {
+  topOffsetMm: number;
+  leftOffsetMm: number;
+  ringDiameterMm: number;
+  lensGapMm: number;
+  flashOffsetXMm: number;
+  flashOffsetYMm: number;
+  flashDiameterMm: number;
+}
+
+function pickRedmiCalibration(cam: RedmiCameraCalibration): RedmiCameraCalibration {
+  return {
+    topOffsetMm: Number(cam.topOffsetMm.toFixed(2)),
+    leftOffsetMm: Number(cam.leftOffsetMm.toFixed(2)),
+    ringDiameterMm: Number(cam.ringDiameterMm.toFixed(2)),
+    lensGapMm: Number(cam.lensGapMm.toFixed(2)),
+    flashOffsetXMm: Number(cam.flashOffsetXMm.toFixed(2)),
+    flashOffsetYMm: Number(cam.flashOffsetYMm.toFixed(2)),
+    flashDiameterMm: Number(cam.flashDiameterMm.toFixed(2)),
+  };
+}
+
+function loadMyRedmiCamera(): RedmiCameraCalibration | null {
+  try {
+    const raw = window.localStorage.getItem(MY_REDMI_CAMERA_STORAGE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== 'object') return null;
+    const keys: Array<keyof RedmiCameraCalibration> = [
+      'topOffsetMm',
+      'leftOffsetMm',
+      'ringDiameterMm',
+      'lensGapMm',
+      'flashOffsetXMm',
+      'flashOffsetYMm',
+      'flashDiameterMm',
+    ];
+    for (const k of keys) {
+      if (typeof p[k] !== 'number' || !Number.isFinite(p[k])) return null;
+    }
+    return pickRedmiCalibration(p as RedmiCameraCalibration);
+  } catch {
+    return null;
+  }
+}
+
+function areCalibrationsEqual(a: RedmiCameraCalibration, b: RedmiCameraCalibration): boolean {
+  return (
+    Math.abs(a.topOffsetMm - b.topOffsetMm) < 0.01 &&
+    Math.abs(a.leftOffsetMm - b.leftOffsetMm) < 0.01 &&
+    Math.abs(a.ringDiameterMm - b.ringDiameterMm) < 0.01 &&
+    Math.abs(a.lensGapMm - b.lensGapMm) < 0.01 &&
+    Math.abs(a.flashOffsetXMm - b.flashOffsetXMm) < 0.01 &&
+    Math.abs(a.flashOffsetYMm - b.flashOffsetYMm) < 0.01 &&
+    Math.abs(a.flashDiameterMm - b.flashDiameterMm) < 0.01
+  );
+}
 
 type ArtworkHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'skew';
 type CropHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -135,6 +197,13 @@ export interface PhoneCoverController {
   addSavedCustomSize: (name: string, widthMm: number, heightMm: number, cornerRadiusMm: number) => void;
   deleteSavedCustomSize: (id: string) => void;
   applySavedCustomSize: (size: SavedCustomPhoneSize) => void;
+  myRedmiCamera: RedmiCameraCalibration | null;
+  isEditingRedmiCamera: boolean;
+  cameraSavedJustNow: boolean;
+  setCameraProfileMode: (mode: CameraProfileMode) => void;
+  toggleEditSaveRedmiCamera: () => void;
+  cancelEditRedmiCamera: () => void;
+  saveMyRedmiCamera: () => void;
   isPrinting: boolean;
   printProgress: PrintProgress | null;
   statusMessage: { type: 'success' | 'error'; text: string } | null;
@@ -151,9 +220,24 @@ export interface PhoneCoverController {
 }
 
 export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverController {
-  const [config, setConfig] = useState<PhoneCoverConfig>(() =>
-    createDefaultPhoneCoverConfig()
+  const [myRedmiCamera, setMyRedmiCamera] = useState<RedmiCameraCalibration | null>(() =>
+    loadMyRedmiCamera()
   );
+  const [isEditingRedmiCamera, setIsEditingRedmiCamera] = useState(false);
+  const [cameraSavedJustNow, setCameraSavedJustNow] = useState(false);
+  const [config, setConfig] = useState<PhoneCoverConfig>(() => {
+    const base = createDefaultPhoneCoverConfig();
+    const saved = loadMyRedmiCamera();
+    if (!saved) return base;
+    return {
+      ...base,
+      camera: {
+        ...base.camera,
+        ...saved,
+        customShapes: createRedmiCustomCameraShapes(saved),
+      },
+    };
+  });
   const [artworkFileName, setArtworkFileName] = useState<string | null>(null);
   const [artworkUrl, setArtworkUrl] = useState<string | null>(null);
   const [artworkImg, setArtworkImg] = useState<HTMLImageElement | null>(null);
@@ -250,26 +334,77 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
       widthMm: preset.widthMm,
       heightMm: preset.heightMm,
       cornerRadiusMm: preset.cornerRadiusMm,
-      camera: preset.hasRedmiCamera
-        ? {
-            ...REDMI_12_5G_DEFAULT_CAMERA,
-            style: prev.camera.style,
-            enabled: true,
-            customShapes:
-              prev.camera.customShapes.length > 0
-                ? prev.camera.customShapes
-                : createRedmiCustomCameraShapes(),
-          }
-        : {
-            ...prev.camera,
-            enabled: true,
-            customShapes:
-              prev.camera.customShapes.length > 0
-                ? prev.camera.customShapes
-                : createRedmiCustomCameraShapes(prev.camera),
-          },
+      camera: {
+        ...prev.camera,
+        customShapes:
+          prev.camera.customShapes.length > 0
+            ? prev.camera.customShapes
+            : createRedmiCustomCameraShapes(prev.camera),
+      },
     }));
   }, []);
+
+  const setCameraProfileMode = useCallback(
+    (mode: CameraProfileMode) => {
+      setSelectedCameraShapeId(null);
+      setIsEditingRedmiCamera(false);
+      const redmiCal = myRedmiCamera ?? pickRedmiCalibration(REDMI_12_5G_DEFAULT_CAMERA);
+      setConfig((prev) => ({
+        ...prev,
+        camera:
+          mode === 'redmi-12-5g'
+            ? {
+                ...prev.camera,
+                ...redmiCal,
+                profileMode: 'redmi-12-5g',
+                enabled: true,
+              }
+            : {
+                ...prev.camera,
+                profileMode: 'custom',
+                enabled: true,
+                customShapes:
+                  prev.camera.customShapes.length > 0
+                    ? prev.camera.customShapes
+                    : createRedmiCustomCameraShapes(prev.camera),
+              },
+      }));
+    },
+    [myRedmiCamera]
+  );
+
+  const saveMyRedmiCamera = useCallback(() => {
+    const next = pickRedmiCalibration(config.camera);
+    try {
+      window.localStorage.setItem(MY_REDMI_CAMERA_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+    setMyRedmiCamera(next);
+    setIsEditingRedmiCamera(false);
+    setCameraSavedJustNow(true);
+    window.setTimeout(() => setCameraSavedJustNow(false), 1600);
+  }, [config.camera]);
+
+  const toggleEditSaveRedmiCamera = useCallback(() => {
+    if (isEditingRedmiCamera) {
+      saveMyRedmiCamera();
+    } else {
+      setIsEditingRedmiCamera(true);
+    }
+  }, [isEditingRedmiCamera, saveMyRedmiCamera]);
+
+  const cancelEditRedmiCamera = useCallback(() => {
+    const cal = myRedmiCamera ?? pickRedmiCalibration(REDMI_12_5G_DEFAULT_CAMERA);
+    setIsEditingRedmiCamera(false);
+    setConfig((prev) => ({
+      ...prev,
+      camera: {
+        ...prev.camera,
+        ...cal,
+      },
+    }));
+  }, [myRedmiCamera]);
 
   const addSavedCustomSize = useCallback(
     (name: string, widthMm: number, heightMm: number, cornerRadiusMm: number) => {
@@ -354,15 +489,25 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
 
   const resetCamera = useCallback(() => {
     setSelectedCameraShapeId(null);
-    setConfig((prev) => ({
-      ...prev,
-      camera: {
-        ...REDMI_12_5G_DEFAULT_CAMERA,
-        style: prev.camera.style,
-        enabled: true,
-        customShapes: createRedmiCustomCameraShapes(),
-      },
-    }));
+    setConfig((prev) =>
+      prev.camera.profileMode === 'redmi-12-5g'
+        ? {
+            ...prev,
+            camera: {
+              ...prev.camera,
+              ...pickRedmiCalibration(REDMI_12_5G_DEFAULT_CAMERA),
+              enabled: true,
+            },
+          }
+        : {
+            ...prev,
+            camera: {
+              ...prev.camera,
+              enabled: true,
+              customShapes: createRedmiCustomCameraShapes(),
+            },
+          }
+    );
   }, []);
 
   const resetTone = useCallback(() => {
@@ -441,7 +586,7 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
         setStatusMessage({
           type: 'success',
           text: testOutlineOnly
-            ? `Outline sent (${config.widthMm.toFixed(1)} × ${config.heightMm.toFixed(1)} mm @ ${config.tone.dpi} DPI)`
+            ? `Top outline sent (${config.widthMm.toFixed(1)} mm @ ${config.tone.dpi} DPI)`
             : `Cover sent (${widthPx}×${heightPx} @ ${config.tone.dpi} DPI)`,
         });
       } catch (err) {
@@ -472,6 +617,13 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
     addSavedCustomSize,
     deleteSavedCustomSize,
     applySavedCustomSize,
+    myRedmiCamera,
+    isEditingRedmiCamera,
+    cameraSavedJustNow,
+    setCameraProfileMode,
+    toggleEditSaveRedmiCamera,
+    cancelEditRedmiCamera,
+    saveMyRedmiCamera,
     isPrinting,
     printProgress,
     statusMessage,
@@ -579,7 +731,7 @@ function ArtworkCropModal({
           </button>
         </div>
 
-        <div className="flex-1 overflow-auto p-6 bg-zinc-100 dark:bg-[#111113] flex items-center justify-center min-h-[280px]">
+        <div className="flex-1 overflow-auto p-6 preview-desk-surface flex items-center justify-center min-h-[280px]">
           <div
             ref={stageRef}
             style={{ aspectRatio: `${imgAspect}` }}
@@ -734,6 +886,12 @@ export function PhoneBackCoverSidebarControls({
     addSavedCustomSize,
     deleteSavedCustomSize,
     applySavedCustomSize,
+    myRedmiCamera,
+    isEditingRedmiCamera,
+    cameraSavedJustNow,
+    setCameraProfileMode,
+    toggleEditSaveRedmiCamera,
+    cancelEditRedmiCamera,
     loadArtworkFile,
     clearArtwork,
     applyPreset,
@@ -747,8 +905,9 @@ export function PhoneBackCoverSidebarControls({
 
   const unit = config.unit;
   const isCustom = config.presetId === 'custom';
+  const isCustomCamera = config.camera.profileMode === 'custom';
   const preset = PHONE_COVER_MAKER_PRESETS.find((p) => p.id === config.presetId);
-  const selectedCustomShape = isCustom
+  const selectedCustomShape = isCustomCamera
     ? config.camera.customShapes.find((s) => s.id === selectedCameraShapeId) ?? null
     : null;
 
@@ -1263,12 +1422,42 @@ export function PhoneBackCoverSidebarControls({
 
         {showCameraPanel && config.camera.enabled && (
           <div className="px-3 pb-3 space-y-2 border-t border-zinc-200/60 dark:border-zinc-800/80 pt-2.5">
+            {/* Camera Mode Toggle: Custom (default flexible) vs My Redmi 12 5G (fixed saved profile) */}
+            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/80 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setCameraProfileMode('custom')}
+                className={`py-1 px-1.5 text-[10px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  isCustomCamera
+                    ? 'bg-white dark:bg-zinc-800 text-blue-700 dark:text-blue-300 shadow-xs'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                Custom
+              </button>
+              <button
+                type="button"
+                onClick={() => setCameraProfileMode('redmi-12-5g')}
+                className={`flex items-center justify-center gap-1 py-1 px-1.5 text-[10px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  !isCustomCamera
+                    ? 'bg-white dark:bg-zinc-800 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                {!isCustomCamera && !isEditingRedmiCamera && (
+                  <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>My Redmi 12 5G</span>
+              </button>
+            </div>
+
+            {/* Cutout Style Toggles: Dashed / White / Off */}
             <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/80 dark:border-zinc-800">
               {(
                 [
                   { id: 'dashed', label: 'Dashed' },
                   { id: 'knockout', label: 'White' },
-                  { id: 'none', label: 'Hidden' },
+                  { id: 'none', label: 'Off' },
                 ] as Array<{ id: CameraCutoutStyle; label: string }>
               ).map((st) => (
                 <button
@@ -1288,7 +1477,7 @@ export function PhoneBackCoverSidebarControls({
               ))}
             </div>
 
-            {isCustom ? (
+            {isCustomCamera ? (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-1">
                   <button
@@ -1311,13 +1500,7 @@ export function PhoneBackCoverSidebarControls({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedCameraShapeId(null);
-                      setConfig((p) => ({
-                        ...p,
-                        camera: { ...p.camera, customShapes: createRedmiCustomCameraShapes() },
-                      }));
-                    }}
+                    onClick={resetCamera}
                     className="px-2 py-1 text-[10px] font-medium rounded-md text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30"
                   >
                     Reset
@@ -1357,84 +1540,242 @@ export function PhoneBackCoverSidebarControls({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <label className="space-y-0.5">
-                        <span className="block text-[9px] text-zinc-500">
-                          {selectedCustomShape.kind === 'circle' ? 'Ø (mm)' : 'W (mm)'}
-                        </span>
-                        <input
-                          type="number"
-                          step={0.5}
-                          min={3}
-                          max={70}
-                          value={Number(selectedCustomShape.widthMm.toFixed(1))}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            if (!Number.isFinite(v)) return;
-                            const clamped = clampNum(v, 3, 70);
-                            updateCustomCameraShape(
-                              selectedCustomShape.id,
-                              selectedCustomShape.kind === 'circle'
-                                ? { widthMm: clamped, heightMm: clamped }
-                                : { widthMm: clamped }
-                            );
-                          }}
-                          className="w-full px-1.5 py-0.5 text-[11px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
-                        />
-                      </label>
-                      {selectedCustomShape.kind === 'rect' ? (
+                    {selectedCustomShape.kind === 'circle' ? (
+                      <div className="grid grid-cols-3 gap-1.5">
                         <label className="space-y-0.5">
-                          <span className="block text-[9px] text-zinc-500">H (mm)</span>
+                          <span className="block text-[9px] text-zinc-500">Ø</span>
                           <input
                             type="number"
                             step={0.5}
-                            min={4}
-                            max={90}
-                            value={Number(selectedCustomShape.heightMm.toFixed(1))}
+                            min={3}
+                            max={70}
+                            value={Number(selectedCustomShape.widthMm.toFixed(1))}
                             onChange={(e) => {
                               const v = parseFloat(e.target.value);
                               if (!Number.isFinite(v)) return;
+                              const clamped = clampNum(v, 3, 70);
                               updateCustomCameraShape(selectedCustomShape.id, {
-                                heightMm: clampNum(v, 4, 90),
+                                widthMm: clamped,
+                                heightMm: clamped,
                               });
                             }}
-                            className="w-full px-1.5 py-0.5 text-[11px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                           />
                         </label>
-                      ) : (
                         <label className="space-y-0.5">
-                          <span className="block text-[9px] text-zinc-500">Y (mm)</span>
+                          <span className="block text-[9px] text-zinc-500">X</span>
                           <input
                             type="number"
                             step={0.5}
                             min={2}
-                            max={150}
+                            max={Math.max(2, config.widthMm - 2)}
+                            value={Number(selectedCustomShape.cxMm.toFixed(1))}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (!Number.isFinite(v)) return;
+                              updateCustomCameraShape(selectedCustomShape.id, {
+                                cxMm: clampNum(v, 2, config.widthMm - 2),
+                              });
+                            }}
+                            className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="block text-[9px] text-zinc-500">Y</span>
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={2}
+                            max={Math.max(2, config.heightMm - 2)}
                             value={Number(selectedCustomShape.cyMm.toFixed(1))}
                             onChange={(e) => {
                               const v = parseFloat(e.target.value);
                               if (!Number.isFinite(v)) return;
                               updateCustomCameraShape(selectedCustomShape.id, {
-                                cyMm: clampNum(v, 2, 150),
+                                cyMm: clampNum(v, 2, config.heightMm - 2),
                               });
                             }}
-                            className="w-full px-1.5 py-0.5 text-[11px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                           />
                         </label>
-                      )}
-                    </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <label className="space-y-0.5">
+                            <span className="block text-[9px] text-zinc-500">W</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={4}
+                              max={70}
+                              value={Number(selectedCustomShape.widthMm.toFixed(1))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                updateCustomCameraShape(selectedCustomShape.id, {
+                                  widthMm: clampNum(v, 4, 70),
+                                });
+                              }}
+                              className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="block text-[9px] text-zinc-500">H</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={4}
+                              max={90}
+                              value={Number(selectedCustomShape.heightMm.toFixed(1))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                updateCustomCameraShape(selectedCustomShape.id, {
+                                  heightMm: clampNum(v, 4, 90),
+                                });
+                              }}
+                              className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="block text-[9px] text-zinc-500">R</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={0}
+                              max={20}
+                              value={Number(selectedCustomShape.radiusMm.toFixed(1))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                updateCustomCameraShape(selectedCustomShape.id, {
+                                  radiusMm: clampNum(v, 0, 20),
+                                });
+                              }}
+                              className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="space-y-0.5">
+                            <span className="block text-[9px] text-zinc-500">X</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={2}
+                              max={Math.max(2, config.widthMm - 2)}
+                              value={Number(selectedCustomShape.cxMm.toFixed(1))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                updateCustomCameraShape(selectedCustomShape.id, {
+                                  cxMm: clampNum(v, 2, config.widthMm - 2),
+                                });
+                              }}
+                              className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="block text-[9px] text-zinc-500">Y</span>
+                            <input
+                              type="number"
+                              step={0.5}
+                              min={2}
+                              max={Math.max(2, config.heightMm - 2)}
+                              value={Number(selectedCustomShape.cyMm.toFixed(1))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (!Number.isFinite(v)) return;
+                                updateCustomCameraShape(selectedCustomShape.id, {
+                                  cyMm: clampNum(v, 2, config.heightMm - 2),
+                                });
+                              }}
+                              className="w-full px-1 py-0.5 text-[10px] tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleEditSaveRedmiCamera}
+                    className={`flex-1 flex items-center justify-center gap-1 py-1.5 px-2 text-[10px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                      cameraSavedJustNow
+                        ? 'bg-emerald-600 text-white'
+                        : isEditingRedmiCamera
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                        : 'border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-800 dark:text-zinc-200 hover:border-blue-500'
+                    }`}
+                  >
+                    {cameraSavedJustNow ? (
+                      <Check className="w-3 h-3" aria-hidden="true" />
+                    ) : isEditingRedmiCamera ? (
+                      <Save className="w-3 h-3" aria-hidden="true" />
+                    ) : (
+                      <Pencil className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    <span>
+                      {cameraSavedJustNow
+                        ? 'Saved'
+                        : isEditingRedmiCamera
+                        ? 'Save Redmi 12 5G'
+                        : 'Edit Redmi 12 5G'}
+                    </span>
+                  </button>
+
+                  {isEditingRedmiCamera && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={resetCamera}
+                        className="px-2 py-1.5 text-[10px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelEditRedmiCamera}
+                        aria-label="Cancel"
+                        className="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                      >
+                        <X className="w-3 h-3" aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between px-0.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                  <span className="inline-flex items-center gap-1 font-medium">
+                    {isEditingRedmiCamera ? (
+                      <Unlock className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                    ) : (
+                      <Lock className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    )}
+                    {isEditingRedmiCamera ? 'Editing' : 'Fixed'}
+                  </span>
+                  <span>
+                    {myRedmiCamera && areCalibrationsEqual(config.camera, myRedmiCamera)
+                      ? 'Saved'
+                      : 'Default'}
+                  </span>
+                </div>
+
                 <div className="grid grid-cols-3 gap-1.5">
                   <label className="space-y-0.5">
                     <span className="block text-[9px] font-medium text-zinc-500">Top</span>
                     <input
                       type="number"
-                      step={0.5}
+                      step={0.2}
                       min={5}
                       max={60}
+                      disabled={!isEditingRedmiCamera}
                       value={config.camera.topOffsetMm}
                       onChange={(e) => {
                         const v = parseFloat(e.target.value);
@@ -1445,16 +1786,17 @@ export function PhoneBackCoverSidebarControls({
                           }));
                         }
                       }}
-                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
                     />
                   </label>
                   <label className="space-y-0.5">
                     <span className="block text-[9px] font-medium text-zinc-500">Left</span>
                     <input
                       type="number"
-                      step={0.5}
+                      step={0.2}
                       min={5}
                       max={45}
+                      disabled={!isEditingRedmiCamera}
                       value={config.camera.leftOffsetMm}
                       onChange={(e) => {
                         const v = parseFloat(e.target.value);
@@ -1465,16 +1807,17 @@ export function PhoneBackCoverSidebarControls({
                           }));
                         }
                       }}
-                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
                     />
                   </label>
                   <label className="space-y-0.5">
-                    <span className="block text-[9px] font-medium text-zinc-500">Ø</span>
+                    <span className="block text-[9px] font-medium text-zinc-500">Ring Ø</span>
                     <input
                       type="number"
-                      step={0.5}
+                      step={0.2}
                       min={6}
                       max={24}
+                      disabled={!isEditingRedmiCamera}
                       value={config.camera.ringDiameterMm}
                       onChange={(e) => {
                         const v = parseFloat(e.target.value);
@@ -1488,18 +1831,96 @@ export function PhoneBackCoverSidebarControls({
                           }));
                         }
                       }}
-                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                      className="w-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
                     />
                   </label>
                 </div>
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={resetCamera}
-                    className="text-[10px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                  >
-                    Reset
-                  </button>
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  <label className="space-y-0.5">
+                    <span className="block text-[9px] font-medium text-zinc-500">Gap</span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      min={10}
+                      max={45}
+                      disabled={!isEditingRedmiCamera}
+                      value={config.camera.lensGapMm}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setConfig((p) => ({
+                            ...p,
+                            camera: { ...p.camera, lensGapMm: clampNum(v, 10, 45) },
+                          }));
+                        }
+                      }}
+                      className="w-full px-1 py-0.5 text-[10px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="block text-[9px] font-medium text-zinc-500">Flash X</span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      min={4}
+                      max={40}
+                      disabled={!isEditingRedmiCamera}
+                      value={config.camera.flashOffsetXMm}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setConfig((p) => ({
+                            ...p,
+                            camera: { ...p.camera, flashOffsetXMm: clampNum(v, 4, 40) },
+                          }));
+                        }
+                      }}
+                      className="w-full px-1 py-0.5 text-[10px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="block text-[9px] font-medium text-zinc-500">Flash Y</span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      min={-10}
+                      max={35}
+                      disabled={!isEditingRedmiCamera}
+                      value={config.camera.flashOffsetYMm}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setConfig((p) => ({
+                            ...p,
+                            camera: { ...p.camera, flashOffsetYMm: clampNum(v, -10, 35) },
+                          }));
+                        }
+                      }}
+                      className="w-full px-1 py-0.5 text-[10px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="block text-[9px] font-medium text-zinc-500">Flash Ø</span>
+                    <input
+                      type="number"
+                      step={0.2}
+                      min={3}
+                      max={16}
+                      disabled={!isEditingRedmiCamera}
+                      value={config.camera.flashDiameterMm}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setConfig((p) => ({
+                            ...p,
+                            camera: { ...p.camera, flashDiameterMm: clampNum(v, 3, 16) },
+                          }));
+                        }
+                      }}
+                      className="w-full px-1 py-0.5 text-[10px] font-medium tabular-nums rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 disabled:opacity-60"
+                    />
+                  </label>
                 </div>
               </div>
             )}
@@ -1887,6 +2308,7 @@ export function PhoneBackCoverCanvasView({
     setPreviewOutlineOnly,
     selectedCameraShapeId,
     setSelectedCameraShapeId,
+    isEditingRedmiCamera,
     cropModalOpen,
     setCropModalOpen,
     loadArtworkFile,
@@ -1947,11 +2369,20 @@ export function PhoneBackCoverCanvasView({
         startHMm: number;
         pxPerMmRendered: number;
       }
+    | {
+        kind: 'move-redmi-cam';
+        shapeId: string;
+        startX: number;
+        startY: number;
+        startCam: RedmiCameraCalibration;
+        pxPerMmRendered: number;
+      }
     | null
   >(null);
 
   const preset = PHONE_COVER_MAKER_PRESETS.find((p) => p.id === config.presetId);
-  const isCustom = config.presetId === 'custom';
+  const isCustomCamera = config.camera.profileMode === 'custom';
+  const isRedmiEditable = config.camera.profileMode === 'redmi-12-5g' && isEditingRedmiCamera;
   const coverLeftMm = (A4_WIDTH_MM - config.widthMm) / 2;
   const coverTopMm = (A4_HEIGHT_MM - config.heightMm) / 2;
 
@@ -1969,9 +2400,9 @@ export function PhoneBackCoverCanvasView({
       includeCalibrationRuler: config.showCalibrationRuler || previewOutlineOnly,
       showCameraInPreview: true,
       selectedCameraShapeId,
-      showCameraSelectionChrome: isCustom,
+      showCameraSelectionChrome: isCustomCamera,
     });
-  }, [artworkImg, config, isCustom, previewOutlineOnly, previewPxPerMm, selectedCameraShapeId]);
+  }, [artworkImg, config, isCustomCamera, previewOutlineOnly, previewPxPerMm, selectedCameraShapeId]);
 
   const applyTransformMove = useCallback(
     (clientX: number, clientY: number, shiftKey: boolean, altKey: boolean) => {
@@ -2149,6 +2580,25 @@ export function PhoneBackCoverCanvasView({
           const nextH = clampNum(Number((st.startHMm + dyMm).toFixed(1)), 6, 90);
           updateCustomCameraShape(st.shapeId, { widthMm: nextW, heightMm: nextH });
         }
+      } else if (st.kind === 'move-redmi-cam') {
+        const nextCam = { ...st.startCam };
+        if (st.shapeId === 'cam-upper') {
+          nextCam.leftOffsetMm = clampNum(Number((st.startCam.leftOffsetMm + dxMm).toFixed(1)), 5, 45);
+          nextCam.topOffsetMm = clampNum(Number((st.startCam.topOffsetMm + dyMm).toFixed(1)), 5, 60);
+        } else if (st.shapeId === 'cam-lower') {
+          nextCam.leftOffsetMm = clampNum(Number((st.startCam.leftOffsetMm + dxMm).toFixed(1)), 5, 45);
+          nextCam.lensGapMm = clampNum(Number((st.startCam.lensGapMm + dyMm).toFixed(1)), 10, 45);
+        } else if (st.shapeId === 'cam-flash') {
+          nextCam.flashOffsetXMm = clampNum(Number((st.startCam.flashOffsetXMm + dxMm).toFixed(1)), 4, 40);
+          nextCam.flashOffsetYMm = clampNum(Number((st.startCam.flashOffsetYMm + dyMm).toFixed(1)), -10, 35);
+        }
+        setConfig((prev) => ({
+          ...prev,
+          camera: {
+            ...prev.camera,
+            ...nextCam,
+          },
+        }));
       }
     },
     [config.heightMm, config.widthMm, setConfig, updateCustomCameraShape]
@@ -2182,7 +2632,7 @@ export function PhoneBackCoverCanvasView({
     const localXMm = sheetXMm - coverLeftMm;
     const localYMm = sheetYMm - coverTopMm;
 
-    if (isCustom && config.camera.enabled) {
+    if (isCustomCamera && config.camera.enabled) {
       const shapes = getActiveCameraShapes(config);
 
       if (selectedCameraShapeId) {
@@ -2229,6 +2679,22 @@ export function PhoneBackCoverCanvasView({
       }
 
       setSelectedCameraShapeId(null);
+    } else if (isRedmiEditable && config.camera.enabled) {
+      const shapes = getActiveCameraShapes(config);
+      for (let i = shapes.length - 1; i >= 0; i--) {
+        const s = shapes[i];
+        if (Math.hypot(localXMm - s.cxMm, localYMm - s.cyMm) <= Math.max(4, s.widthMm / 2)) {
+          interactionRef.current = {
+            kind: 'move-redmi-cam',
+            shapeId: s.id,
+            startX: e.clientX,
+            startY: e.clientY,
+            startCam: pickRedmiCalibration(config.camera),
+            pxPerMmRendered,
+          };
+          return;
+        }
+      }
     }
 
     if (!artworkImg || previewOutlineOnly) return;
@@ -2418,7 +2884,7 @@ export function PhoneBackCoverCanvasView({
       </div>
 
       {/* Centered Large A4 Sheet Preview */}
-      <div className="flex-1 overflow-auto p-6 flex items-center justify-center min-h-0 relative">
+      <div className="flex-1 overflow-auto p-6 preview-desk-surface flex items-center justify-center min-h-0 relative">
         {isDraggingFile && (
           <div className="absolute inset-4 z-20 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-50/80 dark:bg-blue-950/60 backdrop-blur-xs flex items-center justify-center pointer-events-none">
             <p className="text-sm font-semibold text-blue-700 dark:text-blue-200">
@@ -2433,7 +2899,7 @@ export function PhoneBackCoverCanvasView({
               ? undefined
               : { width: `${Math.round((previewBaseWidthPx * zoom) / 100)}px` }
           }
-          className={`relative bg-white rounded-md border border-zinc-300 dark:border-zinc-700 shadow-[0_8px_32px_rgba(0,0,0,0.12)] overflow-visible ${
+          className={`relative preview-sheet-paper rounded-md border border-zinc-300/80 dark:border-zinc-500/30 overflow-visible ${
             zoom === 'fit' ? 'inline-flex h-full max-h-[calc(100vh-5.5rem)] max-w-full' : 'shrink-0 my-auto'
           }`}
         >
@@ -2448,7 +2914,7 @@ export function PhoneBackCoverCanvasView({
             } ${
               artworkImg && !previewOutlineOnly
                 ? 'cursor-grab active:cursor-grabbing'
-                : isCustom
+                : isCustomCamera || isRedmiEditable
                 ? 'cursor-move'
                 : 'cursor-default'
             }`}

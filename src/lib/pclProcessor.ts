@@ -95,7 +95,7 @@ export function hasSheetTransformOverrides(options: PrintJobOptions): boolean {
     options.orientation !== 'portrait' ||
     options.nUp !== '1-up' ||
     options.duplexMode !== 'off' ||
-    options.printQualityMode !== 'halftone'
+    options.printQualityMode !== 'threshold'
   );
 }
 
@@ -1102,17 +1102,16 @@ export async function renderTonedPageUrl(
     options.contrast !== 100 ||
     options.brightness !== 100 ||
     options.grayscale;
-  const needsPreviewBinarize =
-    options.printQualityMode === 'threshold' ||
-    options.printQualityMode === 'ordered';
+  const needsPreviewBinarize = Boolean(options.printQualityMode);
 
   if (!needsTone && !needsCropOrMask && !needsPreviewBinarize) {
     return sourceDataUrl;
   }
 
   const img = await loadImageFromDataUrl(sourceDataUrl);
-  // Cap interactive preview texture at 1200px long edge for crisp Retina + fast slider updates
-  const canvas = renderCroppedMaskedCanvas(img, crop, masks, 1200);
+  // Use crisp preview resolution; slightly cap error-diffusion for responsive switching
+  const maxLongEdge = options.printQualityMode === 'halftone' ? 960 : 1200;
+  const canvas = renderCroppedMaskedCanvas(img, crop, masks, maxLongEdge);
   applyXeroxToneAdjustments(canvas, {
     ...options,
     applyBinarization: needsPreviewBinarize,

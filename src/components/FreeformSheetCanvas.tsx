@@ -4,7 +4,6 @@ import {
   ArrowDown,
   ArrowUp,
   Crop,
-  Grid3x3,
   Lock,
   Maximize2,
   RotateCcw,
@@ -121,12 +120,25 @@ export function FreeformSheetCanvas({
   zoom,
   showMargins,
   snapEnabled,
-  hasMultipleSheets,
 }: FreeformSheetCanvasProps) {
+  const viewportRef = useRef<HTMLDivElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
   const [guides, setGuides] = useState<SnapGuide[]>([]);
   const [itemUrls, setItemUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      setViewportSize({ w: el.clientWidth, h: el.clientHeight });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const sheetMm = useMemo(
     () => getSheetDimensionsMm(options.paperSize, options.orientation),
@@ -176,8 +188,7 @@ export function FreeformSheetCanvas({
       options.contrast !== 100 ||
       options.brightness !== 100 ||
       options.grayscale ||
-      options.printQualityMode === 'threshold' ||
-      options.printQualityMode === 'ordered' ||
+      Boolean(options.printQualityMode) ||
       sheetItems.some((it) => hasActiveCrop(it.crop) || hasActiveMasks(it));
 
     if (!needsProcessing) {
@@ -574,27 +585,38 @@ export function FreeformSheetCanvas({
     [onSelectItem]
   );
 
-  const sheetBaseWidth =
-    options.orientation === 'landscape'
-      ? options.paperSize === 'letter'
-        ? 860
-        : 880
-      : options.paperSize === 'letter'
-      ? 680
-      : 660;
+  const sheetBaseWidth = options.orientation === 'landscape' ? 1040 : 820;
 
-  const sheetStyle: React.CSSProperties =
-    zoom === 'fit'
-      ? {
-          aspectRatio: `${sheetMm.width} / ${sheetMm.height}`,
-          height: hasMultipleSheets ? 'calc(100vh - 20.5rem)' : 'calc(100vh - 14.2rem)',
-          maxHeight: '100%',
-          maxWidth: '100%',
-        }
-      : {
-          aspectRatio: `${sheetMm.width} / ${sheetMm.height}`,
-          width: `${Math.round((sheetBaseWidth * zoom) / 100)}px`,
+  const sheetStyle: React.CSSProperties = useMemo(() => {
+    if (zoom === 'fit') {
+      if (viewportSize.w > 0 && viewportSize.h > 0) {
+        const padX = options.showRuler ? 48 : 24;
+        const padY = options.showRuler ? 48 : 24;
+        const availW = Math.max(200, viewportSize.w - padX);
+        const availH = Math.max(200, viewportSize.h - padY);
+        const scale = Math.min(availW / sheetMm.width, availH / sheetMm.height);
+        return {
+          width: `${Math.round(sheetMm.width * scale)}px`,
+          height: `${Math.round(sheetMm.height * scale)}px`,
         };
+      }
+      return {
+        aspectRatio: `${sheetMm.width} / ${sheetMm.height}`,
+        height: '100%',
+        maxHeight: '100%',
+        maxWidth: '100%',
+      };
+    }
+    return {
+      aspectRatio: `${sheetMm.width} / ${sheetMm.height}`,
+      width: `${Math.round((sheetBaseWidth * zoom) / 100)}px`,
+    };
+  }, [zoom, viewportSize.w, viewportSize.h, options.showRuler, sheetMm.width, sheetMm.height, sheetBaseWidth]);
+
+  const isEvenRotated180 = options.duplexMode === 'even' && options.duplexRotateEven180;
+  const flipOnTopEdge =
+    (options.orientation === 'portrait' && options.duplexFlipEdge === 'short') ||
+    (options.orientation === 'landscape' && options.duplexFlipEdge === 'long');
 
   const gridPctX = (10 / sheetMm.width) * 100;
   const gridPctY = (10 / sheetMm.height) * 100;
@@ -611,9 +633,9 @@ export function FreeformSheetCanvas({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* Contextual Selected Item Bar */}
-      <div className="px-6 py-2 border-b border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-[#171719] flex flex-wrap items-center justify-between gap-2.5 shrink-0 min-h-[42px]">
-        {selectedItem ? (
+      {/* Contextual Selected Item Bar (only shown when an item is selected) */}
+      {selectedItem && (
+      <div className="px-4 py-1.5 border-b border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-[#171719] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <>
             <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 tabular-nums min-w-0">
               <span className="font-semibold text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
@@ -780,19 +802,13 @@ export function FreeformSheetCanvas({
               </button>
             </div>
           </>
-        ) : (
-          <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-            <Grid3x3 className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500" aria-hidden="true" />
-            <span>
-              Select any page or image to drag, resize (8 handles), rotate, crop, mask, or set exact mm/cm dimensions.
-            </span>
-          </div>
-        )}
       </div>
+      )}
 
       {/* Interactive Paper Sheet Viewport */}
       <div
-        className="flex-1 overflow-auto p-6 lg:p-8 flex items-center justify-center min-h-0"
+        ref={viewportRef}
+        className="flex-1 overflow-auto p-2.5 lg:p-3 preview-desk-surface flex items-center justify-center min-h-0"
         onPointerDown={(e) => {
           if (e.target === e.currentTarget) onSelectItem(null);
         }}
@@ -803,7 +819,7 @@ export function FreeformSheetCanvas({
           onPointerDown={(e) => {
             if (e.target === e.currentTarget) onSelectItem(null);
           }}
-          className={`relative bg-white border border-zinc-300/90 dark:border-zinc-700 shadow-[0_6px_28px_rgba(0,0,0,0.10)] select-none shrink-0 my-auto ${
+          className={`relative preview-sheet-paper border border-zinc-300/90 dark:border-zinc-500/30 select-none shrink-0 my-auto ${
             options.showRuler ? 'mt-7 ml-7' : ''
           }`}
         >
@@ -908,6 +924,27 @@ export function FreeformSheetCanvas({
             />
           )}
 
+          {/* Duplex Flip Edge Indicator */}
+          {options.duplexMode !== 'off' && (
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute z-[800] ${
+                flipOnTopEdge
+                  ? 'top-0 inset-x-0 h-1 border-t-2 border-dashed border-blue-500/80'
+                  : 'left-0 inset-y-0 w-1 border-l-2 border-dashed border-blue-500/80'
+              }`}
+            />
+          )}
+
+          {isEvenRotated180 && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-2 right-2 z-[850] px-1.5 py-0.5 rounded bg-blue-600 text-white text-[9px] font-semibold shadow-xs"
+            >
+              180°
+            </div>
+          )}
+
           {/* Empty Sheet State */}
           {sheetItems.length === 0 ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center p-8 text-center gap-3">
@@ -923,7 +960,10 @@ export function FreeformSheetCanvas({
               </button>
             </div>
           ) : (
-            <div className="absolute inset-0 overflow-hidden">
+            <div
+              style={isEvenRotated180 ? { transform: 'rotate(180deg)', transformOrigin: 'center center' } : undefined}
+              className="absolute inset-0 overflow-hidden transition-transform duration-200"
+            >
               {sheetItems.map((item) => {
                 const page = pages.find((p) => p.pageNumber === item.pageNumber);
                 const imgSrc = itemUrls[item.id] ?? page?.highResDataUrl ?? '';
