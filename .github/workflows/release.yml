@@ -23,9 +23,11 @@ jobs:
       - name: Resolve version & guard undefined
         id: ver
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
-          VER="${inputs.version:-$TAG_VER}"
+          VER="${INPUT_VERSION:-$TAG_VER}"
           if [ -z "$VER" ] || [ "$VER" = "undefined" ]; then
             echo "Invalid version: $VER"
             exit 1
