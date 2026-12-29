@@ -233,6 +233,8 @@ export async function executeDirectPrint(
         // Explicit quality/tone/duplex parameters ready for v1.0.10 src-tauri backend
         printQualityMode: options.printQualityMode,
         ditherThreshold: options.ditherThreshold,
+        tonerCap: options.tonerCap,
+        blackPoint: options.blackPoint,
         disableDither: options.printQualityMode !== 'halftone',
         darkness: options.darkness,
         contrast: options.contrast,

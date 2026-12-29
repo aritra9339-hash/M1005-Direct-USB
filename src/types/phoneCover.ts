@@ -5,6 +5,7 @@ export type CoverRasterMode = 'lineart' | 'photo';
 export type CoverFitMode = 'cover' | 'contain';
 export type CameraShapeKind = 'circle' | 'rect';
 export type CameraProfileMode = 'custom' | 'redmi-12-5g';
+export type TestOutlineMode = 'half' | 'full';
 
 export interface PhoneCoverPreset {
   id: PhoneCoverPresetId;
@@ -101,4 +102,8 @@ export interface PhoneCoverConfig {
   showCalibrationRuler: boolean;
   showCropMarks: boolean;
   printOuterBorder: boolean;
+  outlineMode: TestOutlineMode;
+  outlineOffsetXMm: number;
+  outlineOffsetYMm: number;
+  outlineRotationDeg: number;
 }

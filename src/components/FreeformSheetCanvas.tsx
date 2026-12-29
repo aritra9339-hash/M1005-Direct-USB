@@ -188,6 +188,8 @@ export function FreeformSheetCanvas({
       options.contrast !== 100 ||
       options.brightness !== 100 ||
       options.grayscale ||
+      options.blackPoint > 0 ||
+      options.tonerCap < 100 ||
       Boolean(options.printQualityMode) ||
       sheetItems.some((it) => hasActiveCrop(it.crop) || hasActiveMasks(it));
 
@@ -241,6 +243,9 @@ export function FreeformSheetCanvas({
     options.grayscale,
     options.printQualityMode,
     options.ditherThreshold,
+    options.tonerCap,
+    options.blackPoint,
+    options.dpi,
   ]);
 
   // Pointer drag / resize / rotate lifecycle
@@ -808,11 +813,21 @@ export function FreeformSheetCanvas({
       {/* Interactive Paper Sheet Viewport */}
       <div
         ref={viewportRef}
-        className="flex-1 overflow-auto p-2.5 lg:p-3 preview-desk-surface flex items-center justify-center min-h-0"
+        className="relative flex-1 overflow-auto p-2.5 lg:p-3 preview-desk-surface flex items-center justify-center min-h-0"
         onPointerDown={(e) => {
           if (e.target === e.currentTarget) onSelectItem(null);
         }}
       >
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute top-2.5 left-3 z-[20] px-2 py-0.5 rounded-md border text-[10px] font-semibold tabular-nums backdrop-blur-xs ${
+            options.dpi >= 600
+              ? 'border-blue-400/50 bg-blue-50/90 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+              : 'border-amber-400/50 bg-amber-50/90 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+          }`}
+        >
+          {options.dpi} DPI · {options.dpi >= 600 ? 'Fine' : 'Draft'}
+        </div>
         <div
           ref={sheetRef}
           style={sheetStyle}
@@ -897,15 +912,23 @@ export function FreeformSheetCanvas({
             </>
           )}
 
-          {/* Subtle 10mm Snap Grid Overlay */}
+          {/* Subtle DPI-Scaled Snap Grid Overlay (5mm fine at 600 DPI, 10mm at 300 DPI) */}
           {snapEnabled && (
             <div
               aria-hidden="true"
-              style={{
-                backgroundImage:
-                  'linear-gradient(to right, rgba(37,99,235,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(37,99,235,0.08) 1px, transparent 1px)',
-                backgroundSize: `${gridPctX}% ${gridPctY}%`,
-              }}
+              style={
+                options.dpi >= 600
+                  ? {
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(37,99,235,0.09) 1px, transparent 1px), linear-gradient(to bottom, rgba(37,99,235,0.09) 1px, transparent 1px), linear-gradient(to right, rgba(37,99,235,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(37,99,235,0.04) 1px, transparent 1px)',
+                      backgroundSize: `${gridPctX}% ${gridPctY}%, ${gridPctX / 2}% ${gridPctY / 2}%`,
+                    }
+                  : {
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(113,113,122,0.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(113,113,122,0.14) 1px, transparent 1px)',
+                      backgroundSize: `${gridPctX}% ${gridPctY}%`,
+                    }
+              }
               className="pointer-events-none absolute inset-0"
             />
           )}
@@ -994,6 +1017,9 @@ export function FreeformSheetCanvas({
                       src={imgSrc}
                       alt={`Page ${item.pageNumber}`}
                       draggable={false}
+                      style={{
+                        imageRendering: options.dpi <= 300 ? 'pixelated' : 'auto',
+                      }}
                       className="w-full h-full block object-fill pointer-events-none select-none"
                     />
                   </div>

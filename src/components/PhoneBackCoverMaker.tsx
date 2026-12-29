@@ -42,6 +42,7 @@ import {
   createRedmiCustomCameraShapes,
   getActiveCameraShapes,
   getCoverArtworkRectMm,
+  getOutlineBoundsMm,
   loadImageElement,
   renderCoverPrintPng,
   renderCoverSheetToCanvas,
@@ -60,10 +61,49 @@ import type {
   PhoneCoverPresetId,
   PhoneCoverUnit,
   SavedCustomPhoneSize,
+  TestOutlineMode,
 } from '../types/phoneCover';
 
 const CUSTOM_SIZES_STORAGE_KEY = 'm1005-custom-phone-sizes-v1';
-const MY_REDMI_CAMERA_STORAGE_KEY = 'm1005-my-redmi-12-5g-camera-v1';
+const MY_REDMI_CAMERA_STORAGE_KEY = 'm1005-my-redmi-12-5g-camera-v2';
+const OUTLINE_STATE_STORAGE_KEY = 'm1005-test-outline-pos-v1';
+
+interface SavedOutlineState {
+  outlineMode: TestOutlineMode;
+  outlineOffsetXMm: number;
+  outlineOffsetYMm: number;
+  outlineRotationDeg: number;
+}
+
+function normalizeOutlineDeg(deg: number): number {
+  const n = ((deg % 360) + 360) % 360;
+  return Number((Math.abs(n - 360) < 0.05 ? 0 : n).toFixed(1));
+}
+
+function loadSavedOutlineState(): Partial<SavedOutlineState> {
+  try {
+    const raw = window.localStorage.getItem(OUTLINE_STATE_STORAGE_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== 'object') return {};
+    const out: Partial<SavedOutlineState> = {};
+    if (p.outlineMode === 'half' || p.outlineMode === 'full') {
+      out.outlineMode = p.outlineMode;
+    }
+    if (typeof p.outlineOffsetXMm === 'number' && Number.isFinite(p.outlineOffsetXMm)) {
+      out.outlineOffsetXMm = Number(p.outlineOffsetXMm.toFixed(1));
+    }
+    if (typeof p.outlineOffsetYMm === 'number' && Number.isFinite(p.outlineOffsetYMm)) {
+      out.outlineOffsetYMm = Number(p.outlineOffsetYMm.toFixed(1));
+    }
+    if (typeof p.outlineRotationDeg === 'number' && Number.isFinite(p.outlineRotationDeg)) {
+      out.outlineRotationDeg = normalizeOutlineDeg(p.outlineRotationDeg);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 interface RedmiCameraCalibration {
   topOffsetMm: number;
@@ -201,9 +241,11 @@ export interface PhoneCoverController {
   isEditingRedmiCamera: boolean;
   cameraSavedJustNow: boolean;
   setCameraProfileMode: (mode: CameraProfileMode) => void;
+  startEditRedmiCamera: () => void;
   toggleEditSaveRedmiCamera: () => void;
   cancelEditRedmiCamera: () => void;
   saveMyRedmiCamera: () => void;
+  resetOutlinePosition: () => void;
   isPrinting: boolean;
   printProgress: PrintProgress | null;
   statusMessage: { type: 'success' | 'error'; text: string } | null;
@@ -228,11 +270,13 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
   const [config, setConfig] = useState<PhoneCoverConfig>(() => {
     const base = createDefaultPhoneCoverConfig();
     const saved = loadMyRedmiCamera();
-    if (!saved) return base;
+    const savedOutline = loadSavedOutlineState();
+    const withOutline = { ...base, ...savedOutline };
+    if (!saved) return withOutline;
     return {
-      ...base,
+      ...withOutline,
       camera: {
-        ...base.camera,
+        ...withOutline.camera,
         ...saved,
         customShapes: createRedmiCustomCameraShapes(saved),
       },
@@ -261,6 +305,20 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
       // Ignore storage errors
     }
   }, [savedCustomSizes]);
+
+  useEffect(() => {
+    try {
+      const payload: SavedOutlineState = {
+        outlineMode: config.outlineMode,
+        outlineOffsetXMm: Number(config.outlineOffsetXMm.toFixed(1)),
+        outlineOffsetYMm: Number(config.outlineOffsetYMm.toFixed(1)),
+        outlineRotationDeg: normalizeOutlineDeg(config.outlineRotationDeg),
+      };
+      window.localStorage.setItem(OUTLINE_STATE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [config.outlineMode, config.outlineOffsetXMm, config.outlineOffsetYMm, config.outlineRotationDeg]);
 
   useEffect(() => {
     return () => {
@@ -394,6 +452,21 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
     }
   }, [isEditingRedmiCamera, saveMyRedmiCamera]);
 
+  const startEditRedmiCamera = useCallback(() => {
+    const redmiCal = myRedmiCamera ?? pickRedmiCalibration(REDMI_12_5G_DEFAULT_CAMERA);
+    setSelectedCameraShapeId(null);
+    setConfig((prev) => ({
+      ...prev,
+      camera: {
+        ...prev.camera,
+        ...redmiCal,
+        profileMode: 'redmi-12-5g',
+        enabled: true,
+      },
+    }));
+    setIsEditingRedmiCamera(true);
+  }, [myRedmiCamera]);
+
   const cancelEditRedmiCamera = useCallback(() => {
     const cal = myRedmiCamera ?? pickRedmiCalibration(REDMI_12_5G_DEFAULT_CAMERA);
     setIsEditingRedmiCamera(false);
@@ -405,6 +478,15 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
       },
     }));
   }, [myRedmiCamera]);
+
+  const resetOutlinePosition = useCallback(() => {
+    setConfig((prev) => ({
+      ...prev,
+      outlineOffsetXMm: 0,
+      outlineOffsetYMm: 0,
+      outlineRotationDeg: 0,
+    }));
+  }, []);
 
   const addSavedCustomSize = useCallback(
     (name: string, widthMm: number, heightMm: number, cornerRadiusMm: number) => {
@@ -586,7 +668,7 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
         setStatusMessage({
           type: 'success',
           text: testOutlineOnly
-            ? `Top outline sent (${config.widthMm.toFixed(1)} mm @ ${config.tone.dpi} DPI)`
+            ? `${config.outlineMode === 'full' ? 'Full' : 'Half'} outline sent (${config.widthMm.toFixed(1)} mm @ ${config.tone.dpi} DPI)`
             : `Cover sent (${widthPx}×${heightPx} @ ${config.tone.dpi} DPI)`,
         });
       } catch (err) {
@@ -621,9 +703,11 @@ export function usePhoneCoverController(usbStatus: UsbDeviceStatus): PhoneCoverC
     isEditingRedmiCamera,
     cameraSavedJustNow,
     setCameraProfileMode,
+    startEditRedmiCamera,
     toggleEditSaveRedmiCamera,
     cancelEditRedmiCamera,
     saveMyRedmiCamera,
+    resetOutlinePosition,
     isPrinting,
     printProgress,
     statusMessage,
@@ -890,6 +974,7 @@ export function PhoneBackCoverSidebarControls({
     isEditingRedmiCamera,
     cameraSavedJustNow,
     setCameraProfileMode,
+    startEditRedmiCamera,
     toggleEditSaveRedmiCamera,
     cancelEditRedmiCamera,
     loadArtworkFile,
@@ -1422,7 +1507,7 @@ export function PhoneBackCoverSidebarControls({
 
         {showCameraPanel && config.camera.enabled && (
           <div className="px-3 pb-3 space-y-2 border-t border-zinc-200/60 dark:border-zinc-800/80 pt-2.5">
-            {/* Camera Mode Toggle: Custom (default flexible) vs My Redmi 12 5G (fixed saved profile) */}
+            {/* Mutually Exclusive Camera Modes: Custom vs Mi Redmi 12 5G (strictly locked with pencil edit) */}
             <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/80 dark:border-zinc-800">
               <button
                 type="button"
@@ -1435,20 +1520,48 @@ export function PhoneBackCoverSidebarControls({
               >
                 Custom
               </button>
-              <button
-                type="button"
-                onClick={() => setCameraProfileMode('redmi-12-5g')}
-                className={`flex items-center justify-center gap-1 py-1 px-1.5 text-[10px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+              <div
+                className={`flex items-center rounded-md transition-colors min-w-0 ${
                   !isCustomCamera
-                    ? 'bg-white dark:bg-zinc-800 text-emerald-700 dark:text-emerald-300 shadow-xs'
-                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    ? 'bg-white dark:bg-zinc-800 shadow-xs'
+                    : 'hover:bg-zinc-200/50 dark:hover:bg-zinc-900'
                 }`}
               >
-                {!isCustomCamera && !isEditingRedmiCamera && (
-                  <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                )}
-                <span>My Redmi 12 5G</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setCameraProfileMode('redmi-12-5g')}
+                  className={`flex-1 min-w-0 flex items-center justify-center gap-1 py-1 pl-1.5 pr-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                    !isCustomCamera
+                      ? 'text-emerald-700 dark:text-emerald-300'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {!isCustomCamera && !isEditingRedmiCamera && (
+                    <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className="truncate">Mi Redmi 12 5G</span>
+                </button>
+                <button
+                  type="button"
+                  title={isEditingRedmiCamera ? 'Editing Mi Redmi 12 5G' : 'Unlock & edit Mi Redmi 12 5G'}
+                  aria-label="Edit Mi Redmi 12 5G"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isCustomCamera && isEditingRedmiCamera) {
+                      cancelEditRedmiCamera();
+                    } else {
+                      startEditRedmiCamera();
+                    }
+                  }}
+                  className={`p-1 mr-0.5 rounded transition-colors shrink-0 ${
+                    !isCustomCamera && isEditingRedmiCamera
+                      ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                      : 'text-zinc-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400'
+                  }`}
+                >
+                  <Pencil className="w-2.5 h-2.5" aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             {/* Cutout Style Toggles: Dashed / White / Off */}
@@ -1725,8 +1838,8 @@ export function PhoneBackCoverSidebarControls({
                       {cameraSavedJustNow
                         ? 'Saved'
                         : isEditingRedmiCamera
-                        ? 'Save Redmi 12 5G'
-                        : 'Edit Redmi 12 5G'}
+                        ? 'Save'
+                        : 'Edit Mi Redmi 12 5G'}
                     </span>
                   </button>
 
@@ -1742,10 +1855,9 @@ export function PhoneBackCoverSidebarControls({
                       <button
                         type="button"
                         onClick={cancelEditRedmiCamera}
-                        aria-label="Cancel"
-                        className="p-1.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                        className="px-2 py-1.5 text-[10px] font-medium rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
                       >
-                        <X className="w-3 h-3" aria-hidden="true" />
+                        Cancel
                       </button>
                     </>
                   )}
@@ -1758,7 +1870,7 @@ export function PhoneBackCoverSidebarControls({
                     ) : (
                       <Lock className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                     )}
-                    {isEditingRedmiCamera ? 'Editing' : 'Fixed'}
+                    {isEditingRedmiCamera ? 'Unlocked' : 'Locked'}
                   </span>
                   <span>
                     {myRedmiCamera && areCalibrationsEqual(config.camera, myRedmiCamera)
@@ -1958,13 +2070,14 @@ export function PhoneBackCoverSidebarControls({
           >
             {(
               [
-                { id: 'lineart', label: 'Line' },
-                { id: 'photo', label: 'Photo' },
-              ] as Array<{ id: CoverRasterMode; label: string }>
+                { id: 'lineart', label: 'Line', title: 'Crisp edges and borders' },
+                { id: 'photo', label: 'Photo', title: 'Shaded detail' },
+              ] as Array<{ id: CoverRasterMode; label: string; title: string }>
             ).map((mode) => (
               <button
                 key={mode.id}
                 type="button"
+                title={mode.title}
                 onClick={() =>
                   setConfig((p) => ({ ...p, tone: { ...p.tone, rasterMode: mode.id } }))
                 }
@@ -2223,11 +2336,14 @@ export function PhoneBackCoverSidebarFooter({
   usbStatus: UsbDeviceStatus;
 }) {
   const {
+    config,
+    setConfig,
     artworkImg,
     isPrinting,
     printProgress,
     statusMessage,
     handlePrint,
+    setPreviewOutlineOnly,
   } = controller;
 
   const canTestOutline = usbStatus.connected && !isPrinting;
@@ -2265,31 +2381,62 @@ export function PhoneBackCoverSidebarFooter({
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-2">
+      <div className="flex items-center gap-1.5">
         <button
           type="button"
           disabled={!canTestOutline}
           onClick={() => void handlePrint(true)}
-          className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+          className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
         >
           <Scan className="w-3.5 h-3.5" aria-hidden="true" />
           <span>Test Outline</span>
         </button>
 
-        <button
-          type="button"
-          disabled={!canFullPrint}
-          onClick={() => void handlePrint(false)}
-          className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
-            canFullPrint
-              ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-xs cursor-pointer'
-              : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
-          }`}
+        <div
+          role="group"
+          aria-label="Test outline scope"
+          className="flex items-center gap-0.5 p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 shrink-0"
         >
-          <Printer className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>{isPrinting ? 'Printing...' : 'Print Cover'}</span>
-        </button>
+          {(
+            [
+              { id: 'half', label: 'Half', title: 'Top registration and cameras only' },
+              { id: 'full', label: 'Full', title: 'Full body outline' },
+            ] as const
+          ).map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              title={m.title}
+              aria-pressed={config.outlineMode === m.id}
+              onClick={() => {
+                setConfig((p) => ({ ...p, outlineMode: m.id }));
+                setPreviewOutlineOnly(true);
+              }}
+              className={`px-2 py-1.5 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                config.outlineMode === m.id
+                  ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
       </div>
+
+      <button
+        type="button"
+        disabled={!canFullPrint}
+        onClick={() => void handlePrint(false)}
+        className={`w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+          canFullPrint
+            ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-xs cursor-pointer'
+            : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
+        }`}
+      >
+        <Printer className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>{isPrinting ? 'Printing...' : 'Print Cover'}</span>
+      </button>
     </div>
   );
 }
@@ -2313,12 +2460,27 @@ export function PhoneBackCoverCanvasView({
     setCropModalOpen,
     loadArtworkFile,
     updateCustomCameraShape,
+    resetOutlinePosition,
   } = controller;
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
   const [zoom, setZoom] = useState<number | 'fit'>('fit');
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isOutlineSelected, setIsOutlineSelected] = useState(true);
+  const [isArtworkSelected, setIsArtworkSelected] = useState(true);
+
+  useEffect(() => {
+    if (previewOutlineOnly) {
+      setIsOutlineSelected(true);
+    }
+  }, [previewOutlineOnly]);
+
+  useEffect(() => {
+    if (artworkImg) {
+      setIsArtworkSelected(true);
+    }
+  }, [artworkImg]);
 
   const interactionRef = useRef<
     | {
@@ -2377,6 +2539,21 @@ export function PhoneBackCoverCanvasView({
         startCam: RedmiCameraCalibration;
         pxPerMmRendered: number;
       }
+    | {
+        kind: 'move-outline';
+        startX: number;
+        startY: number;
+        startOffsetXMm: number;
+        startOffsetYMm: number;
+        pxPerMmRendered: number;
+      }
+    | {
+        kind: 'rotate-outline';
+        centerX: number;
+        centerY: number;
+        startAngleRad: number;
+        startRotationDeg: number;
+      }
     | null
   >(null);
 
@@ -2385,9 +2562,10 @@ export function PhoneBackCoverCanvasView({
   const isRedmiEditable = config.camera.profileMode === 'redmi-12-5g' && isEditingRedmiCamera;
   const coverLeftMm = (A4_WIDTH_MM - config.widthMm) / 2;
   const coverTopMm = (A4_HEIGHT_MM - config.heightMm) / 2;
+  const outlineBounds = previewOutlineOnly ? getOutlineBoundsMm(config) : null;
 
-  // Reflect selected DPI directly in preview sampling sharpness (300 vs 600 DPI)
-  const previewPxPerMm = config.tone.dpi === 600 ? 6.0 : 3.0;
+  // Reflect selected DPI visibly in preview sampling sharpness (300 vs 600 DPI)
+  const previewPxPerMm = config.tone.dpi === 600 ? 7.0 : 2.5;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -2397,10 +2575,11 @@ export function PhoneBackCoverCanvasView({
       sheetWidthPx: A4_WIDTH_MM * previewPxPerMm,
       sheetHeightPx: A4_HEIGHT_MM * previewPxPerMm,
       testOutlineOnly: previewOutlineOnly,
-      includeCalibrationRuler: config.showCalibrationRuler || previewOutlineOnly,
+      includeCalibrationRuler: config.showCalibrationRuler && !previewOutlineOnly,
       showCameraInPreview: true,
       selectedCameraShapeId,
-      showCameraSelectionChrome: isCustomCamera,
+      showCameraSelectionChrome: isCustomCamera && !previewOutlineOnly,
+      showOutlineDragChrome: false,
     });
   }, [artworkImg, config, isCustomCamera, previewOutlineOnly, previewPxPerMm, selectedCameraShapeId]);
 
@@ -2408,6 +2587,22 @@ export function PhoneBackCoverCanvasView({
     (clientX: number, clientY: number, shiftKey: boolean, altKey: boolean) => {
       const st = interactionRef.current;
       if (!st) return;
+
+      if (st.kind === 'rotate-outline') {
+        const angleRad = Math.atan2(clientY - st.centerY, clientX - st.centerX);
+        const deltaDeg = ((angleRad - st.startAngleRad) * 180) / Math.PI;
+        let nextDeg = normalizeOutlineDeg(st.startRotationDeg + deltaDeg);
+        if (shiftKey) {
+          nextDeg = normalizeOutlineDeg(Math.round(nextDeg / 15) * 15);
+        } else {
+          nextDeg = Math.round(nextDeg) % 360;
+        }
+        setConfig((prev) => ({
+          ...prev,
+          outlineRotationDeg: nextDeg,
+        }));
+        return;
+      }
 
       const dxMm = (clientX - st.startX) / st.pxPerMmRendered;
       const dyMm = (clientY - st.startY) / st.pxPerMmRendered;
@@ -2599,6 +2794,20 @@ export function PhoneBackCoverCanvasView({
             ...nextCam,
           },
         }));
+      } else if (st.kind === 'move-outline') {
+        setConfig((prev) => {
+          const next = {
+            ...prev,
+            outlineOffsetXMm: Number((st.startOffsetXMm + dxMm).toFixed(1)),
+            outlineOffsetYMm: Number((st.startOffsetYMm + dyMm).toFixed(1)),
+          };
+          const clamped = getOutlineBoundsMm(next);
+          return {
+            ...prev,
+            outlineOffsetXMm: Number(clamped.clampedOffsetXMm.toFixed(1)),
+            outlineOffsetYMm: Number(clamped.clampedOffsetYMm.toFixed(1)),
+          };
+        });
       }
     },
     [config.heightMm, config.widthMm, setConfig, updateCustomCameraShape]
@@ -2631,6 +2840,12 @@ export function PhoneBackCoverCanvasView({
     const sheetYMm = (e.clientY - rect.top) / pxPerMmRendered;
     const localXMm = sheetXMm - coverLeftMm;
     const localYMm = sheetYMm - coverTopMm;
+
+    if (previewOutlineOnly) {
+      // Clicking on blank white A4 sheet outside the outline box deselects the blue border
+      setIsOutlineSelected(false);
+      return;
+    }
 
     if (isCustomCamera && config.camera.enabled) {
       const shapes = getActiveCameraShapes(config);
@@ -2697,7 +2912,30 @@ export function PhoneBackCoverCanvasView({
       }
     }
 
-    if (!artworkImg || previewOutlineOnly) return;
+    if (!artworkImg || previewOutlineOnly) {
+      setIsArtworkSelected(false);
+      return;
+    }
+
+    // Check if pointer is inside the cover frame or artwork bounding box
+    const box = getCoverArtworkRectMm(artworkImg, config);
+    const rad = (-config.artwork.rotationDeg * Math.PI) / 180;
+    const dxArt = sheetXMm - box.cxMm;
+    const dyArt = sheetYMm - box.cyMm;
+    const localArtX = dxArt * Math.cos(rad) - dyArt * Math.sin(rad);
+    const localArtY = dxArt * Math.sin(rad) + dyArt * Math.cos(rad);
+    const insideArtwork =
+      Math.abs(localArtX) <= box.widthMm / 2 && Math.abs(localArtY) <= box.heightMm / 2;
+    const insideCover =
+      localXMm >= 0 && localXMm <= config.widthMm && localYMm >= 0 && localYMm <= config.heightMm;
+
+    if (!insideArtwork && !insideCover) {
+      setIsArtworkSelected(false);
+      setSelectedCameraShapeId(null);
+      return;
+    }
+
+    setIsArtworkSelected(true);
     interactionRef.current = {
       kind: 'pan-art',
       startX: e.clientX,
@@ -2884,7 +3122,41 @@ export function PhoneBackCoverCanvasView({
       </div>
 
       {/* Centered Large A4 Sheet Preview */}
-      <div className="flex-1 overflow-auto p-6 preview-desk-surface flex items-center justify-center min-h-0 relative">
+      <div
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) {
+            setIsOutlineSelected(false);
+            setIsArtworkSelected(false);
+            setSelectedCameraShapeId(null);
+          }
+        }}
+        className="flex-1 overflow-auto p-6 preview-desk-surface flex items-center justify-center min-h-0 relative"
+      >
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute top-3 left-3 z-[20] px-2 py-0.5 rounded-md border text-[10px] font-semibold tabular-nums backdrop-blur-xs ${
+            config.tone.dpi >= 600
+              ? 'border-blue-400/50 bg-blue-50/90 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+              : 'border-amber-400/50 bg-amber-50/90 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+          }`}
+        >
+          {config.tone.dpi} DPI · {config.tone.dpi >= 600 ? 'Fine' : 'Draft'}
+        </div>
+
+        {previewOutlineOnly &&
+          outlineBounds &&
+          (Math.abs(outlineBounds.clampedOffsetXMm) > 0.2 ||
+            Math.abs(outlineBounds.clampedOffsetYMm) > 0.2 ||
+            Math.abs(config.outlineRotationDeg) > 0.2) && (
+            <button
+              type="button"
+              onClick={resetOutlinePosition}
+              className="absolute top-3 right-3 z-[20] px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[11px] font-semibold text-blue-600 dark:text-blue-400 shadow-xs backdrop-blur-xs transition-colors whitespace-nowrap"
+            >
+              Center
+            </button>
+          )}
+
         {isDraggingFile && (
           <div className="absolute inset-4 z-20 rounded-2xl border-2 border-dashed border-blue-500 bg-blue-50/80 dark:bg-blue-950/60 backdrop-blur-xs flex items-center justify-center pointer-events-none">
             <p className="text-sm font-semibold text-blue-700 dark:text-blue-200">
@@ -2903,16 +3175,42 @@ export function PhoneBackCoverCanvasView({
             zoom === 'fit' ? 'inline-flex h-full max-h-[calc(100vh-5.5rem)] max-w-full' : 'shrink-0 my-auto'
           }`}
         >
+          {/* Preview-only DPI-scaled reference grid on A4 sheet (hidden unless Ruler is on) */}
+          {config.showCalibrationRuler && (
+            <div
+              aria-hidden="true"
+              style={
+                config.tone.dpi >= 600
+                  ? {
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(37,99,235,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(37,99,235,0.06) 1px, transparent 1px)',
+                      backgroundSize: `${(5 / A4_WIDTH_MM) * 100}% ${(5 / A4_HEIGHT_MM) * 100}%`,
+                    }
+                  : {
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(113,113,122,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(113,113,122,0.12) 1px, transparent 1px)',
+                      backgroundSize: `${(10 / A4_WIDTH_MM) * 100}% ${(10 / A4_HEIGHT_MM) * 100}%`,
+                    }
+              }
+              className="pointer-events-none absolute inset-0 rounded-md z-[2]"
+            />
+          )}
+
           <canvas
             ref={canvasRef}
             onPointerDown={handleCanvasPointerDown}
             onWheel={handleWheel}
-            className={`block select-none rounded-md ${
+            style={{
+              imageRendering: config.tone.dpi <= 300 ? 'pixelated' : 'auto',
+            }}
+            className={`relative z-[1] block select-none rounded-md ${
               zoom === 'fit'
                 ? 'h-full w-auto max-w-full max-h-full'
                 : 'w-full h-auto'
             } ${
-              artworkImg && !previewOutlineOnly
+              previewOutlineOnly
+                ? 'cursor-default touch-none'
+                : artworkImg
                 ? 'cursor-grab active:cursor-grabbing'
                 : isCustomCamera || isRedmiEditable
                 ? 'cursor-move'
@@ -2920,8 +3218,158 @@ export function PhoneBackCoverCanvasView({
             }`}
           />
 
+          {/* Interactive Test Outline move + rotate box (NO resize handles — dimensions stay locked) */}
+          {previewOutlineOnly && outlineBounds && (
+            <div
+              role="application"
+              aria-label="Drag to move or rotate test outline"
+              title="Drag to move test outline (use top handle to rotate; camera size is locked)"
+              onPointerDown={(e) => {
+                const canvas = canvasRef.current;
+                if (!canvas) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setIsOutlineSelected(true);
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore capture errors on synthetic events
+                }
+                const rect = canvas.getBoundingClientRect();
+                const pxPerMmRendered = rect.width / A4_WIDTH_MM;
+                const bounds = getOutlineBoundsMm(config);
+                interactionRef.current = {
+                  kind: 'move-outline',
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  startOffsetXMm: bounds.clampedOffsetXMm,
+                  startOffsetYMm: bounds.clampedOffsetYMm,
+                  pxPerMmRendered,
+                };
+              }}
+              onPointerMove={(e) => {
+                const kind = interactionRef.current?.kind;
+                if (kind !== 'move-outline' && kind !== 'rotate-outline') return;
+                e.preventDefault();
+                applyTransformMove(e.clientX, e.clientY, e.shiftKey, e.altKey);
+              }}
+              onPointerUp={(e) => {
+                const kind = interactionRef.current?.kind;
+                if (kind === 'move-outline' || kind === 'rotate-outline') {
+                  interactionRef.current = null;
+                }
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore release errors
+                }
+              }}
+              onPointerCancel={(e) => {
+                const kind = interactionRef.current?.kind;
+                if (kind === 'move-outline' || kind === 'rotate-outline') {
+                  interactionRef.current = null;
+                }
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore release errors
+                }
+              }}
+              style={{
+                left: `${(outlineBounds.boxXMm / A4_WIDTH_MM) * 100}%`,
+                top: `${(outlineBounds.boxYMm / A4_HEIGHT_MM) * 100}%`,
+                width: `${(outlineBounds.boxWMm / A4_WIDTH_MM) * 100}%`,
+                height: `${(outlineBounds.boxHMm / A4_HEIGHT_MM) * 100}%`,
+                transform: `rotate(${config.outlineRotationDeg}deg)`,
+                transformOrigin: 'center center',
+              }}
+              className={`absolute z-[15] pointer-events-auto touch-none select-none cursor-move rounded-sm border-2 transition-colors ${
+                isOutlineSelected
+                  ? 'border-dashed border-blue-500/80 hover:border-blue-600 active:border-blue-700 bg-blue-500/[0.03] hover:bg-blue-500/[0.06] active:bg-blue-500/[0.09]'
+                  : 'border-transparent bg-transparent'
+              }`}
+            >
+              {/* Single rotation stem + handle (shown only when selected; no resize handles) */}
+              {isOutlineSelected && (
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-5 left-1/2 -translate-x-1/2 w-px h-5 bg-blue-500/80"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Rotate test outline"
+                    title="Drag to rotate test outline"
+                    onPointerDown={(e) => {
+                      const box = e.currentTarget.parentElement;
+                      if (!box) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsOutlineSelected(true);
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // Ignore capture errors on synthetic events
+                      }
+                      const rect = box.getBoundingClientRect();
+                      const centerX = rect.left + rect.width / 2;
+                      const centerY = rect.top + rect.height / 2;
+                      const startAngleRad = Math.atan2(e.clientY - centerY, e.clientX - centerX);
+                      interactionRef.current = {
+                        kind: 'rotate-outline',
+                        centerX,
+                        centerY,
+                        startAngleRad,
+                        startRotationDeg: config.outlineRotationDeg,
+                      };
+                    }}
+                    onPointerMove={(e) => {
+                      if (interactionRef.current?.kind !== 'rotate-outline') return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      applyTransformMove(e.clientX, e.clientY, e.shiftKey, e.altKey);
+                    }}
+                    onPointerUp={(e) => {
+                      if (interactionRef.current?.kind === 'rotate-outline') {
+                        interactionRef.current = null;
+                      }
+                      e.stopPropagation();
+                      try {
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                      } catch {
+                        // Ignore release errors
+                      }
+                    }}
+                    onPointerCancel={(e) => {
+                      if (interactionRef.current?.kind === 'rotate-outline') {
+                        interactionRef.current = null;
+                      }
+                      e.stopPropagation();
+                      try {
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                      } catch {
+                        // Ignore release errors
+                      }
+                    }}
+                    className="absolute -top-9 left-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-white dark:bg-zinc-900 border-2 border-blue-600 text-blue-600 dark:text-blue-400 shadow-sm flex items-center justify-center cursor-grab active:cursor-grabbing hover:scale-110 transition-transform touch-none"
+                  >
+                    <RotateCw className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Interactive preview-only free stretch, resize & skew handles */}
-          {artworkBox && (
+          {artworkBox && isArtworkSelected && (
             <div
               aria-hidden="true"
               style={{

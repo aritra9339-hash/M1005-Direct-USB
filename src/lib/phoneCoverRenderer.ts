@@ -95,15 +95,15 @@ export const DISPLAY_SIZE_HELPERS: DisplaySizePreset[] = [
 // Accurate Redmi 12 5G top-left tri-ring frameless rear camera layout (mm from cover edges)
 export const REDMI_12_5G_DEFAULT_CAMERA: CameraCutoutConfig = {
   enabled: true,
-  profileMode: 'custom',
+  profileMode: 'redmi-12-5g',
   style: 'dashed',
-  topOffsetMm: 19.5,
-  leftOffsetMm: 16.0,
-  ringDiameterMm: 14.5,
-  lensGapMm: 22.5,
-  flashOffsetXMm: 16.8,
-  flashOffsetYMm: 11.2,
-  flashDiameterMm: 7.4,
+  topOffsetMm: 14,
+  leftOffsetMm: 12.8,
+  ringDiameterMm: 18,
+  lensGapMm: 21,
+  flashOffsetXMm: 17,
+  flashOffsetYMm: 11,
+  flashDiameterMm: 14.8,
   customShapes: [],
 };
 
@@ -186,9 +186,13 @@ export function createDefaultPhoneCoverConfig(): PhoneCoverConfig {
       crop: { ...ZERO_ARTWORK_CROP },
     },
     tone: { ...DEFAULT_COVER_TONE },
-    showCalibrationRuler: true,
+    showCalibrationRuler: false,
     showCropMarks: true,
     printOuterBorder: true,
+    outlineMode: 'half',
+    outlineOffsetXMm: 0,
+    outlineOffsetYMm: 0,
+    outlineRotationDeg: 0,
   };
 }
 
@@ -618,6 +622,69 @@ function drawTopCameraRegistration(
   ctx.restore();
 }
 
+/**
+ * Computes the Test Outline bounding box in A4 sheet millimeters, accounting for
+ * `half` (top registration + camera cluster) vs `full` (entire phone body) mode
+ * and user X/Y offset clamped safely within A4 paper margins.
+ */
+export function getOutlineBoundsMm(
+  config: Pick<
+    PhoneCoverConfig,
+    'widthMm' | 'heightMm' | 'camera' | 'outlineMode' | 'outlineOffsetXMm' | 'outlineOffsetYMm'
+  >,
+  sheetWidthMm = A4_WIDTH_MM,
+  sheetHeightMm = A4_HEIGHT_MM
+): {
+  coverXMm: number;
+  coverYMm: number;
+  boxXMm: number;
+  boxYMm: number;
+  boxWMm: number;
+  boxHMm: number;
+  clampedOffsetXMm: number;
+  clampedOffsetYMm: number;
+} {
+  const padSideMm = 6;
+  const padTopMm = 9;
+  const baseCoverX = (sheetWidthMm - config.widthMm) / 2;
+  const baseCoverY = (sheetHeightMm - config.heightMm) / 2;
+
+  let outlineContentBottomMm = config.heightMm;
+  if (config.outlineMode === 'half') {
+    const shapes = getActiveCameraShapes(config);
+    let maxCamBottom = 18;
+    for (const s of shapes) {
+      const bottom = s.cyMm + (s.kind === 'circle' ? s.widthMm / 2 : s.heightMm / 2);
+      if (bottom > maxCamBottom) maxCamBottom = bottom;
+    }
+    outlineContentBottomMm = Math.min(config.heightMm, Math.max(24, maxCamBottom + 6));
+  }
+
+  // Relax edge clamping so multiple outlines can be tucked right into any A4 corner/edge
+  const edgeAllowanceMm = 10;
+  const minX = -edgeAllowanceMm - baseCoverX;
+  const maxX = sheetWidthMm - config.widthMm + edgeAllowanceMm - baseCoverX;
+  const minY = -edgeAllowanceMm - baseCoverY;
+  const maxY = sheetHeightMm - outlineContentBottomMm + edgeAllowanceMm - baseCoverY;
+
+  const clampedOffsetXMm = Math.max(minX, Math.min(maxX, config.outlineOffsetXMm ?? 0));
+  const clampedOffsetYMm = Math.max(minY, Math.min(maxY, config.outlineOffsetYMm ?? 0));
+
+  const coverXMm = baseCoverX + clampedOffsetXMm;
+  const coverYMm = baseCoverY + clampedOffsetYMm;
+
+  return {
+    coverXMm,
+    coverYMm,
+    boxXMm: coverXMm - padSideMm,
+    boxYMm: coverYMm - padTopMm,
+    boxWMm: config.widthMm + padSideMm * 2,
+    boxHMm: outlineContentBottomMm + padTopMm,
+    clampedOffsetXMm,
+    clampedOffsetYMm,
+  };
+}
+
 function traceCameraShapePath(
   ctx: CanvasRenderingContext2D,
   coverX: number,
@@ -747,6 +814,7 @@ export function renderCoverSheetToCanvas(
     showCameraInPreview?: boolean;
     selectedCameraShapeId?: string | null;
     showCameraSelectionChrome?: boolean;
+    showOutlineDragChrome?: boolean;
   }
 ): void {
   const {
@@ -758,6 +826,7 @@ export function renderCoverSheetToCanvas(
     showCameraInPreview = true,
     selectedCameraShapeId = null,
     showCameraSelectionChrome = false,
+    showOutlineDragChrome = false,
   } = options;
 
   canvas.width = Math.max(1, Math.round(sheetWidthPx));
@@ -768,32 +837,125 @@ export function renderCoverSheetToCanvas(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+  const sheetWidthMm = canvas.width / pxPerMm;
+  const sheetHeightMm = canvas.height / pxPerMm;
   const coverW = config.widthMm * pxPerMm;
   const coverH = config.heightMm * pxPerMm;
   const coverR = config.cornerRadiusMm * pxPerMm;
-  const coverX = (canvas.width - coverW) / 2;
-  const coverY = (canvas.height - coverH) / 2;
+
+  const outlineBounds = testOutlineOnly
+    ? getOutlineBoundsMm(config, sheetWidthMm, sheetHeightMm)
+    : null;
+  const coverX = outlineBounds ? outlineBounds.coverXMm * pxPerMm : (canvas.width - coverW) / 2;
+  const coverY = outlineBounds ? outlineBounds.coverYMm * pxPerMm : (canvas.height - coverH) / 2;
 
   const preset = PHONE_COVER_MAKER_PRESETS.find((p) => p.id === config.presetId);
   const presetLabel = preset ? preset.shortLabel : 'Custom';
 
+  const outlineRotationDeg =
+    testOutlineOnly && outlineBounds ? config.outlineRotationDeg ?? 0 : 0;
+  const hasOutlineRotation =
+    testOutlineOnly && outlineBounds && Math.abs(outlineRotationDeg) > 0.05;
+  const outlinePivotX = outlineBounds
+    ? (outlineBounds.boxXMm + outlineBounds.boxWMm / 2) * pxPerMm
+    : 0;
+  const outlinePivotY = outlineBounds
+    ? (outlineBounds.boxYMm + outlineBounds.boxHMm / 2) * pxPerMm
+    : 0;
+
   if (testOutlineOnly) {
-    drawTopCameraRegistration(
-      ctx,
-      coverX,
-      coverY,
-      coverW,
-      coverR,
-      pxPerMm,
-      config.widthMm
-    );
+    ctx.save();
+    if (hasOutlineRotation) {
+      ctx.translate(outlinePivotX, outlinePivotY);
+      ctx.rotate((outlineRotationDeg * Math.PI) / 180);
+      ctx.translate(-outlinePivotX, -outlinePivotY);
+    }
+
+    if (config.outlineMode === 'full') {
+      // Full Body outline template (no artwork fill, saves toner while showing full phone body)
+      ctx.save();
+      roundedRectPath(ctx, coverX, coverY, coverW, coverH, coverR);
+      ctx.strokeStyle = '#18181b';
+      ctx.lineWidth = Math.max(1, 0.28 * pxPerMm);
+      ctx.stroke();
+      ctx.restore();
+      drawCropMarks(ctx, coverX, coverY, coverW, coverH, pxPerMm);
+
+      // Minimal 10 mm reference strip above top edge
+      const refY = coverY - 5.2 * pxPerMm;
+      const barLen = 10 * pxPerMm;
+      const barStartX = coverX + Math.max(0, coverR * 0.2);
+      ctx.save();
+      ctx.strokeStyle = '#27272a';
+      ctx.fillStyle = '#3f3f46';
+      ctx.lineWidth = Math.max(1, 0.2 * pxPerMm);
+      ctx.beginPath();
+      ctx.moveTo(barStartX, refY);
+      ctx.lineTo(barStartX + barLen, refY);
+      ctx.moveTo(barStartX, refY - 1.2 * pxPerMm);
+      ctx.lineTo(barStartX, refY + 1.2 * pxPerMm);
+      ctx.moveTo(barStartX + barLen, refY - 1.2 * pxPerMm);
+      ctx.lineTo(barStartX + barLen, refY + 1.2 * pxPerMm);
+      ctx.stroke();
+      const fontSize = Math.max(7.5, 2.05 * pxPerMm);
+      ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText('10 mm', barStartX + barLen + 1.6 * pxPerMm, refY);
+      ctx.textAlign = 'right';
+      ctx.fillText(
+        `FULL · ${config.widthMm.toFixed(1)}×${config.heightMm.toFixed(1)}`,
+        coverX + coverW - Math.max(0, coverR * 0.2),
+        refY
+      );
+      ctx.restore();
+    } else {
+      drawTopCameraRegistration(
+        ctx,
+        coverX,
+        coverY,
+        coverW,
+        coverR,
+        pxPerMm,
+        config.widthMm
+      );
+    }
+
+    if (showOutlineDragChrome && outlineBounds) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(37, 99, 235, 0.55)';
+      ctx.lineWidth = Math.max(1, 0.24 * pxPerMm);
+      ctx.setLineDash([1.6 * pxPerMm, 1.2 * pxPerMm]);
+      ctx.strokeRect(
+        outlineBounds.boxXMm * pxPerMm,
+        outlineBounds.boxYMm * pxPerMm,
+        outlineBounds.boxWMm * pxPerMm,
+        outlineBounds.boxHMm * pxPerMm
+      );
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (showCameraInPreview) {
+      drawCameraCutouts(
+        ctx,
+        coverX,
+        coverY,
+        pxPerMm,
+        config,
+        true,
+        selectedCameraShapeId,
+        showCameraSelectionChrome
+      );
+    }
+
+    ctx.restore();
+    return;
   } else if (config.showCropMarks) {
     drawCropMarks(ctx, coverX, coverY, coverW, coverH, pxPerMm);
   }
 
-  if (testOutlineOnly) {
-    // Lower body stays completely blank to avoid reusable-paper ghosting and wasted toner
-  } else if (artworkImg && artworkImg.naturalWidth > 0 && artworkImg.naturalHeight > 0) {
+  if (artworkImg && artworkImg.naturalWidth > 0 && artworkImg.naturalHeight > 0) {
     const bufW = Math.max(2, Math.round(coverW));
     const bufH = Math.max(2, Math.round(coverH));
     const artCanvas = document.createElement('canvas');

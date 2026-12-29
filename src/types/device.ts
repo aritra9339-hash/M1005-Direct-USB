@@ -41,7 +41,9 @@ export interface PrintJobOptions {
   orientation: PageOrientation;
   nUp: NUpLayout;
   printQualityMode: PrintQualityMode;
-  ditherThreshold: number; // 64 to 220 (default 136)
+  ditherThreshold: number; // 64 to 220 (default 138)
+  tonerCap: number; // 50 to 100 (100 = full black density; lower saves toner / reduces banding)
+  blackPoint: number; // 0 to 100 (0 = neutral; crushes muddy shadow haze to black)
   duplexMode: DuplexMode;
   duplexFlipEdge: DuplexFlipEdge;
   duplexRotateEven180: boolean;

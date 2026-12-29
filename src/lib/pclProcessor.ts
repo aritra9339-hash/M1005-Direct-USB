@@ -95,7 +95,10 @@ export function hasSheetTransformOverrides(options: PrintJobOptions): boolean {
     options.orientation !== 'portrait' ||
     options.nUp !== '1-up' ||
     options.duplexMode !== 'off' ||
-    options.printQualityMode !== 'threshold'
+    options.printQualityMode !== 'smooth' ||
+    options.ditherThreshold !== 138 ||
+    options.tonerCap !== 100 ||
+    options.blackPoint !== 12
   );
 }
 
@@ -737,13 +740,21 @@ export function applyXeroxToneAdjustments(
   > & {
     printQualityMode?: PrintQualityMode;
     ditherThreshold?: number;
+    tonerCap?: number;
+    blackPoint?: number;
     applyBinarization?: boolean;
   }
 ): void {
   const qualityMode = options.printQualityMode;
   const shouldBinarize = Boolean(options.applyBinarization && qualityMode);
+  const blackPoint = Math.max(0, Math.min(100, options.blackPoint ?? 0));
+  const tonerCap = Math.max(50, Math.min(100, options.tonerCap ?? 100));
   const needsTone =
-    options.darkness !== 0 || options.contrast !== 100 || options.brightness !== 100;
+    options.darkness !== 0 ||
+    options.contrast !== 100 ||
+    options.brightness !== 100 ||
+    blackPoint > 0 ||
+    tonerCap < 100;
   if (!needsTone && !options.grayscale && !shouldBinarize) return;
 
   const ctx = canvas.getContext('2d');
@@ -756,9 +767,16 @@ export function applyXeroxToneAdjustments(
       : 1 / (1 + Math.abs(options.darkness) / 45);
   const contrastFactor = options.contrast / 100;
   const brightnessOffset = (options.brightness - 100) / 100;
+  const bpNorm = blackPoint / 255;
+  const bpSpan = Math.max(0.25, 1 - bpNorm);
+  // Toner cap scales dark density floor smoothly for halftone / preview toning
+  const capFloor = tonerCap < 100 ? ((100 - tonerCap) / 100) * 0.42 : 0;
 
   for (let i = 0; i < 256; i++) {
     let v = i / 255;
+    if (blackPoint > 0) {
+      v = Math.max(0, Math.min(1, (v - bpNorm) / bpSpan));
+    }
     if (options.darkness !== 0) {
       v = Math.pow(v, gamma);
     }
@@ -767,6 +785,9 @@ export function applyXeroxToneAdjustments(
     }
     if (options.brightness !== 100) {
       v = v + brightnessOffset;
+    }
+    if (capFloor > 0) {
+      v = capFloor + Math.max(0, Math.min(1, v)) * (1 - capFloor);
     }
     lut[i] = Math.round(Math.max(0, Math.min(1, v)) * 255);
   }
@@ -793,39 +814,56 @@ export function applyXeroxToneAdjustments(
     }
   }
 
-  // Step 2: Print quality / anti-dither stage
+  // Step 2: Print quality / anti-banding & toner-cap stage
   if (shouldBinarize && qualityMode) {
-    const threshold = Math.max(64, Math.min(220, options.ditherThreshold ?? 136));
+    const threshold = Math.max(64, Math.min(220, options.ditherThreshold ?? 138));
+    // Ordered Bayer gate enforces real 1-bit laser toner limiting when tonerCap < 100%
+    const applyTonerCapGate = tonerCap < 100;
+    const capLevel = (tonerCap / 100) * 16;
 
     if (qualityMode === 'smooth') {
-      // Anti-speckle document/text mode:
-      // Clamps paper haze (>= 240) to pure white and solid dark fills (<= threshold-20)
-      // to pure black, then applies a clean threshold with zero error-diffusion dots.
+      // Clean Binary: anti-speckle haze removal (clamps light paper haze to pure white)
       const blackFloor = Math.max(0, threshold - 20);
-      for (let i = 0; i < data.length; i += 4) {
-        const px = data[i];
-        let out: number;
-        if (px >= 240) {
-          out = 255;
-        } else if (px <= blackFloor) {
-          out = 0;
-        } else {
-          out = px < threshold ? 0 : 255;
+      for (let y = 0; y < h; y++) {
+        const bayerRow = BAYER_4X4[y & 3];
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          const px = data[i];
+          let isBlack: boolean;
+          if (px >= 238) {
+            isBlack = false;
+          } else if (px <= blackFloor) {
+            isBlack = true;
+          } else {
+            isBlack = px < threshold;
+          }
+          if (isBlack && applyTonerCapGate && bayerRow[x & 3] + 0.5 > capLevel) {
+            isBlack = false;
+          }
+          const out = isBlack ? 0 : 255;
+          data[i] = out;
+          data[i + 1] = out;
+          data[i + 2] = out;
         }
-        data[i] = out;
-        data[i + 1] = out;
-        data[i + 2] = out;
       }
     } else if (qualityMode === 'threshold') {
-      // Razor-sharp pure binary line-art/text threshold
-      for (let i = 0; i < data.length; i += 4) {
-        const out = data[i] < threshold ? 0 : 255;
-        data[i] = out;
-        data[i + 1] = out;
-        data[i + 2] = out;
+      // Pure binary threshold
+      for (let y = 0; y < h; y++) {
+        const bayerRow = BAYER_4X4[y & 3];
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          let isBlack = data[i] < threshold;
+          if (isBlack && applyTonerCapGate && bayerRow[x & 3] + 0.5 > capLevel) {
+            isBlack = false;
+          }
+          const out = isBlack ? 0 : 255;
+          data[i] = out;
+          data[i + 1] = out;
+          data[i + 2] = out;
+        }
       }
     } else if (qualityMode === 'ordered') {
-      // Clean 4x4 Bayer ordered halftone screen (uniform dots, zero random speckling/worms)
+      // Ordered Bayer 4x4 halftone screen (uniform dots, zero random banding/worms)
       for (let y = 0; y < h; y++) {
         const row = BAYER_4X4[y & 3];
         for (let x = 0; x < w; x++) {
@@ -834,11 +872,14 @@ export function applyXeroxToneAdjustments(
           let out: number;
           if (v >= 242) {
             out = 255;
-          } else if (v <= 18) {
+          } else if (v <= 18 && !applyTonerCapGate) {
             out = 0;
           } else {
             const bayerThreshold = ((row[x & 3] + 0.5) / 16) * 255;
             out = v > bayerThreshold ? 255 : 0;
+          }
+          if (out === 0 && applyTonerCapGate && row[x & 3] + 0.5 > capLevel) {
+            out = 255;
           }
           data[i] = out;
           data[i + 1] = out;
@@ -846,7 +887,7 @@ export function applyXeroxToneAdjustments(
         }
       }
     } else if (qualityMode === 'halftone') {
-      // Photo halftone: Floyd-Steinberg error diffusion for smooth gradients
+      // Soft: Floyd-Steinberg error diffusion for smooth photo shading
       const work = new Float32Array(w * h);
       for (let p = 0; p < w * h; p++) {
         work[p] = data[p * 4];
@@ -1091,7 +1132,15 @@ export async function renderTonedPageUrl(
   sourceDataUrl: string,
   options: Pick<
     PrintJobOptions,
-    'darkness' | 'contrast' | 'brightness' | 'grayscale' | 'printQualityMode' | 'ditherThreshold'
+    | 'darkness'
+    | 'contrast'
+    | 'brightness'
+    | 'grayscale'
+    | 'printQualityMode'
+    | 'ditherThreshold'
+    | 'tonerCap'
+    | 'blackPoint'
+    | 'dpi'
   >,
   crop?: CropRegion,
   masks?: MaskRect[]
@@ -1101,7 +1150,9 @@ export async function renderTonedPageUrl(
     options.darkness !== 0 ||
     options.contrast !== 100 ||
     options.brightness !== 100 ||
-    options.grayscale;
+    options.grayscale ||
+    options.blackPoint > 0 ||
+    options.tonerCap < 100;
   const needsPreviewBinarize = Boolean(options.printQualityMode);
 
   if (!needsTone && !needsCropOrMask && !needsPreviewBinarize) {
@@ -1109,8 +1160,15 @@ export async function renderTonedPageUrl(
   }
 
   const img = await loadImageFromDataUrl(sourceDataUrl);
-  // Use crisp preview resolution; slightly cap error-diffusion for responsive switching
-  const maxLongEdge = options.printQualityMode === 'halftone' ? 960 : 1200;
+  // Visibly reflect 300 vs 600 DPI sampling resolution & halftone dot fineness in preview
+  const is600 = options.dpi >= 600;
+  const maxLongEdge = is600
+    ? options.printQualityMode === 'halftone'
+      ? 1120
+      : 1440
+    : options.printQualityMode === 'halftone'
+    ? 540
+    : 620;
   const canvas = renderCroppedMaskedCanvas(img, crop, masks, maxLongEdge);
   applyXeroxToneAdjustments(canvas, {
     ...options,

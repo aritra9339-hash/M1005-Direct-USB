@@ -314,6 +314,9 @@ export function PrintWorkspace({
     options.orientation,
     options.printQualityMode,
     options.ditherThreshold,
+    options.tonerCap,
+    options.blackPoint,
+    options.dpi,
   ]);
 
   useEffect(() => {
@@ -570,8 +573,10 @@ export function PrintWorkspace({
       darkness: 0,
       contrast: 100,
       brightness: 100,
-      printQualityMode: 'threshold',
-      ditherThreshold: 136,
+      printQualityMode: 'smooth',
+      ditherThreshold: 138,
+      tonerCap: 100,
+      blackPoint: 12,
       scalePercent: 100,
       scaleMode: 'auto',
       orientation: 'portrait',
@@ -1635,8 +1640,8 @@ export function PrintWorkspace({
                   <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
                     {preparedDoc.fileName}
                   </h2>
-                  <span className="hidden xl:inline text-[11px] font-medium text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap shrink-0">
-                    A4
+                  <span className="hidden lg:inline text-[11px] font-medium text-zinc-500 dark:text-zinc-400 tabular-nums whitespace-nowrap shrink-0">
+                    A4 · {options.dpi} DPI
                   </span>
                 </div>
 
